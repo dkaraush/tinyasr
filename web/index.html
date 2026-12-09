@@ -261,7 +261,7 @@ const MODELS = [
   // Germanic (TZF7, tinyasr 9: Zapformer c6 NO LSTM, dual Norwegian Bokmål/Nynorsk + strict diacritic isolation + native English CS)
   { file: "nl-sv-no-da-is-af.tzf", name: "Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans", langs: ["nl", "sv", "no-Bokmål", "no-Nynorsk", "da", "is", "af"], mb: 36.5 },
   // Japanese (TZF7, tinyasr 9: Zapformer c6 NO LSTM, 3 writing systems: Standard, Pure Hiragana, Pure Katakana + native English CS)
-  { file: "ja.tzf", name: "Japanese (Standard, Hiragana, Katakana)", langs: ["ja", "ja_hira", "ja_kata"], mb: 37.0 },
+  { file: "ja.tzf", name: "Japanese (Standard, Hiragana, Katakana)", langs: ["ja", "ja-Hira", "ja-Kana"], mb: 37.0 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {
