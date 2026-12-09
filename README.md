@@ -70,6 +70,9 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Danish | 17.17 / 27.66 | 18.01 / 30.50 |
 |  |  | Icelandic | 10.07 / 21.59 | – |
 |  |  | Afrikaans | 18.81 / 30.79 | – |
+| `ja` (70M) | 37.0 MiB | Japanese (Standard) (CER) | 7.35 / 13.91 | 21.82 / 25.45 |
+|  |  | Japanese (Hiragana) (CER) | 5.37 / 11.62 | 16.41 / 18.66 |
+|  |  | Japanese (Katakana) (CER) | 5.40 / 11.59 | 16.34 / 18.87 |
 
 ### License
 
