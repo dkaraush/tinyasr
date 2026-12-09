@@ -262,6 +262,8 @@ const MODELS = [
   { file: "nl-sv-no-da-is-af.tzf", name: "Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans", langs: ["nl", "sv", "no-Bokmål", "no-Nynorsk", "da", "is", "af"], mb: 36.5 },
   // Japanese (TZF7, tinyasr 9: Zapformer c6 NO LSTM, 3 writing systems: Standard, Pure Hiragana, Pure Katakana + native English CS)
   { file: "ja.tzf", name: "Japanese (Standard, Hiragana, Katakana)", langs: ["ja", "ja-Hira", "ja-Kana"], mb: 37.0 },
+  // Hebrew (TZF7, tinyasr 9: Zapformer c6 NO LSTM, unvocalized Modern Hebrew + native English CS + ITN)
+  { file: "he.tzf", name: "Hebrew", langs: ["he"], mb: 36.1 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {
@@ -296,7 +298,8 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   no: MODELS.findIndex(m => m.file === "nl-sv-no-da-is-af.tzf"), nn: MODELS.findIndex(m => m.file === "nl-sv-no-da-is-af.tzf"),
   da: MODELS.findIndex(m => m.file === "nl-sv-no-da-is-af.tzf"), is: MODELS.findIndex(m => m.file === "nl-sv-no-da-is-af.tzf"),
   af: MODELS.findIndex(m => m.file === "nl-sv-no-da-is-af.tzf"),
-  ja: MODELS.findIndex(m => m.file === "ja.tzf") };
+  ja: MODELS.findIndex(m => m.file === "ja.tzf"),
+  he: MODELS.findIndex(m => m.file === "he.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
