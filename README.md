@@ -74,6 +74,8 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Japanese (Hiragana) (CER) | 5.37 / 11.62 | 16.41 / 18.66 |
 |  |  | Japanese (Katakana) (CER) | 5.40 / 11.59 | 16.34 / 18.87 |
 | `he` (69M) | 36.1 MiB | Hebrew | 21.36 / 26.57 | 9.91 / 13.03 |
+| `kk-ky` (70M) | 36.0 MiB | Kazakh | 8.31 / 12.56 | 13.30 / 21.45 |
+|  |  | Kyrgyz | 10.94 / 14.37 | 12.99 / 19.36 |
 
 ### License
 
