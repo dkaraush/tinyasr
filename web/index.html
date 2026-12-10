@@ -266,6 +266,10 @@ const MODELS = [
   { file: "he.tzf", name: "Hebrew", langs: ["he"], mb: 36.1 },
   // Kazakh + Kyrgyz (TZF7, tinyasr 9: Zapformer c6 NO LSTM, strict Cyrillic isolation + native Russian & English code-switching)
   { file: "kk-ky.tzf", name: "Kazakh, Kyrgyz", langs: ["kk", "ky"], mb: 36.0 },
+  // Thai + Lao (TZF7, tinyasr 9: Zapformer c6 NO LSTM, Thai & Lao scripts + native English code-switching)
+  { file: "th-lo.tzf", name: "Thai, Lao", langs: ["th", "lo"], mb: 35.1 },
+  // Burmese (TZF7, tinyasr 9: Zapformer c6 NO LSTM, Myanmar script + native English code-switching)
+  { file: "my.tzf", name: "Burmese", langs: ["my"], mb: 34.2 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {

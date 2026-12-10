@@ -76,6 +76,9 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `he` (69M) | 36.1 MiB | Hebrew | 21.36 / 26.57 | 9.91 / 13.03 |
 | `kk-ky` (70M) | 36.0 MiB | Kazakh | 8.31 / 12.56 | 13.30 / 21.45 |
 |  |  | Kyrgyz | 10.94 / 14.37 | 12.99 / 19.36 |
+| `th-lo` (67M) | 35.1 MiB | Thai (CER) | 6.21 / 7.53 | 2.60 / 3.56 |
+|  |  | Lao (CER) | 13.10 / 15.23 | 4.15 / 6.68 |
+| `my` (66M) | 34.2 MiB | Burmese (CER) | 6.51 / 9.52 | – |
 
 ### License
 
