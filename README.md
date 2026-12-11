@@ -94,6 +94,7 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Estonian | 10.42 / 15.43 | 14.92 / 22.16 |
 | `ro-sq` (67M) | 35.1 MiB | Romanian | 10.84 / 15.27 | 4.14 / 6.94 |
 |  |  | Albanian | — | 12.11 / 15.58 |
+| `el` (66M) | 34.2 MiB | Greek | 10.27 / 15.70 | 10.04 / 15.02 |
 
 ### License
 
