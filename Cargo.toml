@@ -3,6 +3,9 @@ name = "tinyasr"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+description = "Rust library for running small Zipformer models, trained for speech recognition on device."
+repository = "https://github.com/dkaraush/tinyasr"
+include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
 crate-type = ["rlib", "staticlib"]
