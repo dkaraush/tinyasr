@@ -85,6 +85,10 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Sinhala | — | — |
 |  |  | Odia | 19.96 / 23.83 | 26.41 / 28.69 |
 |  |  | Assamese | 20.91 / 25.72 | 17.85 / 22.77 |
+| `ta-te-kn-ml` (70M) | 37.0 MiB | Tamil | 27.37 / 31.68 | 29.87 / 33.31 |
+|  |  | Telugu | 21.48 / 24.39 | 44.38 / 48.77 |
+|  |  | Kannada | 18.02 / 21.44 | — |
+|  |  | Malayalam | 17.45 / 20.20 | — |
 
 ### License
 
