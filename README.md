@@ -79,6 +79,12 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `th-lo` (67M) | 35.1 MiB | Thai (CER) | 6.21 / 7.53 | 2.60 / 3.56 |
 |  |  | Lao (CER) | 13.10 / 15.23 | 4.15 / 6.68 |
 | `my` (66M) | 34.2 MiB | Burmese (CER) | 6.51 / 9.52 | – |
+| `gu-bn-pa-si-or-as` (70M) | 36.5 MiB | Gujarati | 17.46 / 22.08 | — |
+|  |  | Bengali | 16.20 / 20.41 | 13.66 / 17.35 |
+|  |  | Punjabi | 17.04 / 22.09 | 17.45 / 20.87 |
+|  |  | Sinhala | — | — |
+|  |  | Odia | 19.96 / 23.83 | 26.41 / 28.69 |
+|  |  | Assamese | 20.91 / 25.72 | 17.85 / 22.77 |
 
 ### License
 
