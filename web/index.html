@@ -276,6 +276,8 @@ const MODELS = [
   { file: "ta-te-kn-ml.tzf", name: "Tamil, Telugu, Kannada, Malayalam", langs: ["ta", "te", "kn", "ml"], mb: 37.0 },
   // Uralic (TZF7, tinyasr 9: Zapformer c6 NO LSTM, Hungarian, Finnish, Estonian + native English CS)
   { file: "hu-fi-et.tzf", name: "Hungarian, Finnish, Estonian", langs: ["hu", "fi", "et"], mb: 36.2 },
+  // Romanian + Albanian (TZF7, tinyasr 9: Zapformer c6 NO LSTM, strict per-language blocks + native English CS)
+  { file: "ro-sq.tzf", name: "Romanian, Albanian", langs: ["ro", "sq"], mb: 35.1 },
 ];
 // fetches name.gz, or name itself when there's no .gz
 async function fetchModelFile(name) {
@@ -291,7 +293,7 @@ async function gunzip(buf) {
   if (b[0] !== 0x1f || b[1] !== 0x8b) return buf;
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
-const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili", hi: "हिन्दी", mr: "मराठी", ur: "اردو", pl: "Polski", cs: "Čeština", sk: "Slovenčina", bg: "Български", sr: "Српски", sr_latn: "Srpski (Latinica)", hr: "Hrvatski", bs: "Bosanski", sl: "Slovenščina", mk: "Македонски", gu: "ગુજરાતી", bn: "বাংলা", pa: "ਪੰਜਾਬੀ", si: "සිංහල", or: "ଓଡ଼ିଆ", as: "অসমীয়া", ta: "தமிழ்", te: "తెలుగు", kn: "ಕನ್ನಡ", ml: "മലയാളം", hu: "Magyar", fi: "Suomi", et: "Eesti" };
+const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili", hi: "हिन्दी", mr: "मराठी", ur: "اردو", pl: "Polski", cs: "Čeština", sk: "Slovenčina", bg: "Български", sr: "Српски", sr_latn: "Srpski (Latinica)", hr: "Hrvatski", bs: "Bosanski", sl: "Slovenščina", mk: "Македонски", gu: "ગુજરાતી", bn: "বাংলা", pa: "ਪੰਜਾਬੀ", si: "සිංහල", or: "ଓଡ଼ିଆ", as: "অসমীয়া", ta: "தமிழ்", te: "తెలుగు", kn: "ಕನ್ನಡ", ml: "മലയാളം", hu: "Magyar", fi: "Suomi", et: "Eesti", ro: "Română", sq: "Shqip" };
 // Auto-detect: the model each language is recognized with (en, ru: the en-ru-uk model). tinylid v14 (60 classes, 2026-11-23)
 // knows Indonesian and Malay (-> id-ms.tzf: one model for both, so tinylid's id/ms mix-ups stay inside it and the code picks
 // the spelling), French and German (-> fr-de.tzf), Mandarin (zh -> zh.tzf, Simplified unless the Traditional variant was
@@ -319,7 +321,8 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   ta: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), te: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
   kn: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), ml: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
   hu: MODELS.findIndex(m => m.file === "hu-fi-et.tzf"), fi: MODELS.findIndex(m => m.file === "hu-fi-et.tzf"),
-  et: MODELS.findIndex(m => m.file === "hu-fi-et.tzf") };
+  et: MODELS.findIndex(m => m.file === "hu-fi-et.tzf"),
+  ro: MODELS.findIndex(m => m.file === "ro-sq.tzf"), sq: MODELS.findIndex(m => m.file === "ro-sq.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
