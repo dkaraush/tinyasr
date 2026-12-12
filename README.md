@@ -95,6 +95,11 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `ro-sq` (67M) | 35.1 MiB | Romanian | 10.84 / 15.27 | 4.14 / 6.94 |
 |  |  | Albanian | — | 12.11 / 15.58 |
 | `el` (66M) | 34.2 MiB | Greek | 10.27 / 15.70 | 10.04 / 15.02 |
+| `ka-hy` (67M) | 35.1 MiB | Georgian | 13.75 / 17.52 | 9.34 / 14.57 |
+|  |  | Armenian | 8.58 / 12.34 | 9.12 / 14.66 |
+| `yue` (73M) | 37.9 MiB | Cantonese (CER) | 11.12 / 16.83 | 6.94 / 10.03 |
+| `lt-lv` (67M) | 35.1 MiB | Lithuanian | 11.99 / 24.13 | 8.26 / 18.06 |
+|  |  | Latvian | 6.97 / 15.92 | 6.04 / 11.32 |
 
 ### License
 
