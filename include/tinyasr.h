@@ -114,13 +114,17 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  * the surest wins (that many times the cost). Starts from start_lang (may be NULL: the first).
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
  * fastest; streaming text is always greedy). push / finish return a JSON array of events:
- *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9}, ...]}   final words, appended
+ *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9,"conf":0.97}, ...]}   final words, appended
  *   {"type":"replace","words":[...]}   at finish when tinypar is set: replaces all committed words of the session with full-context paragraphs
  *   {"type":"partial","open":[...],"tail":[...]}   words not final yet (replace the previous partial); in a pause the
  *                                                  end-of-turn head says the speaker goes on after, the last ends "..."
  *   {"type":"language","lang":"uk"}      several languages: the recognizer switched to this one
  *   {"type":"eou","at":3.1,"p":0.93}   the end-of-turn head at a pause (> 0.5: the sentence ends); also at finish when
- *                                      the last sentence is open: <= 0.5, its last word ends "..." (cut off mid-thought)
+ *                                      the last sentence is open: <= 0.5, its last word ends "..." (cut off mid-thought).
+ *                                      Not a confidence in the text: that is each word's "conf".
+ * Every word has "conf" in [0, 1]: how sure the recognizer is of it (geometric mean of its tokens' probabilities in
+ * the pass that wrote it; 1 for paragraph breaks). Higher is surer; a ranking score, not a calibrated probability:
+ * validate thresholds per model on your own audio. It says nothing of words the recognizer missed.
  */
 /* NULL if m is NULL. */
 tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *langs, const char *start_lang,
@@ -131,7 +135,7 @@ const char *tinyasr_session_lang(const tinyasr_session *s); /* the current langu
 void tinyasr_session_free(tinyasr_session *s);
 
 /* A recorded file (copied; langs and beam as for sessions): only the full-context pass, piece by piece. next returns the next piece's final
- * words as a JSON array of {"text","start","end"} (seconds), or NULL at the end. NULL if m is NULL. */
+ * words as a JSON array of {"text","start","end","conf"} (times in seconds), or NULL at the end. NULL if m is NULL. */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const float *pcm, size_t n, const char *langs, uint32_t beam);
 const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);

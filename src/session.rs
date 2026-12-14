@@ -214,7 +214,7 @@ impl<'m> Session<'m> {
         let mut ws: Vec<W> = ws.iter().zip(texts).map(|(w, text)| W { w: text, ..w.clone() }).collect();
         ws = units(ws, self.m.asr.langs[self.lang].units);
         let sp = spans(&ws, from, |f| usize::try_from(f - f0).ok().and_then(|i| self.vf.get(i).copied()));
-        ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
+        ws.into_iter().zip(sp).map(|(w, (start, end))| Word { conf: w.conf(), text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
     }
 
     fn stream_words(&self) -> Vec<W> {
@@ -321,7 +321,7 @@ impl<'m> Session<'m> {
             w.text = close(&w.text, false, lang);
         }
         let mut key = String::new();
-        for w in open.iter().chain([Word { text: "\0".into(), start: 0.0, end: 0.0, join: false }].iter()).chain(&tail) {
+        for w in open.iter().chain([Word { text: "\0".into(), start: 0.0, end: 0.0, join: false, conf: 1.0 }].iter()).chain(&tail) {
             key.push_str(&w.text);
             key.push(' ');
         }
