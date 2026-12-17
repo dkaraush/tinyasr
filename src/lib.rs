@@ -95,6 +95,11 @@ pub struct Word {
     pub start: f32,
     pub end: f32,
     pub join: bool,
+    /// How sure the recognizer is of this word, in [0, 1]: the geometric mean of the probabilities of its tokens
+    /// (punctuation included) in the pass that wrote it. Higher is surer; it is a ranking score, not a calibrated
+    /// probability (thresholds are per model and should be validated on the host's own audio). It says nothing of
+    /// words the recognizer missed. 1 for the line / paragraph breaks `tinypar` inserts.
+    pub conf: f32,
 }
 
 /// What recognition reports, in order.
@@ -109,7 +114,8 @@ pub enum Event {
     Partial { open: Vec<Word>, tail: Vec<Word> },
     /// With several languages: the recognizer switched to this one (its code; words from now on are in it).
     Language(String),
-    /// Diagnostics: the end-of-turn head at a pause (time s, P(the speaker has finished)).
+    /// Diagnostics: the end-of-turn head at a pause (time s, P(the speaker has finished)). Not a confidence in the
+    /// text: for that see [`Word::conf`].
     Eou { at: f32, p: f32 },
 }
 

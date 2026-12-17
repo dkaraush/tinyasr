@@ -82,14 +82,14 @@ fn words(ws: &[Word], o: &mut String) {
         }
         o.push_str("{\"text\":");
         esc(&w.text, o);
-        o.push_str(&format!(",\"start\":{:.2},\"end\":{:.2}", w.start, w.end));
+        o.push_str(&format!(",\"start\":{:.2},\"end\":{:.2},\"conf\":{:.3}", w.start, w.end, w.conf));
         o.push_str(if w.join { ",\"join\":true}" } else { "}" });
     }
     o.push(']');
 }
 
 /// Events as a JSON array: {"type": "commit", "words": [...]}, {"type": "partial", "open": [...], "tail": [...]},
-/// {"type": "language", "lang": "en"}, {"type": "eou", "at": s, "p": P}; a word is {"text", "start", "end"} plus "join": true when it is written without a
+/// {"type": "language", "lang": "en"}, {"type": "eou", "at": s, "p": P}; a word is {"text", "start", "end", "conf"} plus "join": true when it is written without a
 /// space before it (Khmer syllables, Chinese characters).
 pub fn events_json(ev: &[Event]) -> String {
     let mut o = String::from("[");
@@ -380,7 +380,7 @@ pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
     unsafe { f.as_ref() }.map_or(core::ptr::null(), |f| lang_str(f.m, f.f.lang()))
 }
 
-/// The next piece's final words (JSON array of {"text", "start", "end"}), or null when the file is done.
+/// The next piece's final words (JSON array of {"text", "start", "end", "conf"}), or null when the file is done.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
@@ -413,5 +413,21 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
     if !f.is_null() {
         // SAFETY: f came from tinyasr_file_new.
         drop(unsafe { Box::from_raw(f) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Word;
+
+    #[test]
+    fn words_carry_conf() {
+        let w = |text: &str, conf| Word { text: text.into(), start: 0.5, end: 0.9, join: false, conf };
+        let j = events_json(&[Event::Commit(vec![w("Hello,", 0.97), w("world", 0.4)])]);
+        assert_eq!(
+            j,
+            r#"[{"type":"commit","words":[{"text":"Hello,","start":0.50,"end":0.90,"conf":0.970},{"text":"world","start":0.50,"end":0.90,"conf":0.400}]}]"#
+        );
     }
 }
