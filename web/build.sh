@@ -1,6 +1,10 @@
 #!/bin/bash
 # WebAssembly builds of tinyasr for the demo page: wasm32 + SIMD128 -> web/tinyasr.wasm (one thread), and with threads
 # (atomics, shared memory imported from the page: std rebuilt with them, nightly Rust with rust-src) -> web/tinyasr-mt.wasm
+# tinylid is in them too (its C API: include/tinylid.h): the page's language ID loads the same files.
+set -eo pipefail
+# Keep the checkout and toolchain paths out of the published binaries.
+export CARGO_PROFILE_RELEASE_TRIM_PATHS=all
 cd "$(dirname "$0")/wasm"
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown || exit 1
 cp target/wasm32-unknown-unknown/release/tinyasr_web.wasm ../tinyasr.wasm
@@ -20,4 +24,4 @@ cp target/mt/wasm32-unknown-unknown/release/tinyasr_web.wasm ../tinyasr-mt.wasm
 RUSTFLAGS="${MT/+simd128/+simd128,+relaxed-simd}" cargo +nightly build -Z build-std=std,panic_abort --release \
   --target wasm32-unknown-unknown --target-dir target/mt-relaxed || exit 1
 cp target/mt-relaxed/wasm32-unknown-unknown/release/tinyasr_web.wasm ../tinyasr-mt-relaxed.wasm
-ls -la ../tinyasr*.wasm
+ls -la ../tiny*.wasm
