@@ -5,11 +5,12 @@ use crate::compat::F64Ext;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::kernels::exp;
 use crate::model::{LangInfo, Token, Units};
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
-/// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
-/// token; `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
+/// often writes trailing punctuation only once it has heard the pause after it); `lp`, `n`: sum of its tokens'
+/// log-probabilities and their count (its confidence: [`W::conf`]); `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
 /// it (a unit inside a word).
 #[derive(Clone, Debug, Default)]
 pub struct W {
@@ -18,8 +19,17 @@ pub struct W {
     pub te: f64,
     pub tw: f64,
     pub lp: f32,
+    pub n: u32,
     pub ts: Vec<(usize, f64)>,
     pub join: bool,
+}
+
+impl W {
+    /// Geometric mean of its tokens' probabilities, in [0, 1] (1 for a word without tokens). Every unit cut from a
+    /// word ([`units`]) has the word's.
+    pub fn conf(&self) -> f32 {
+        if self.n == 0 { 1.0 } else { exp(self.lp / self.n as f32) }
+    }
 }
 
 /// The model's end-of-utterance token (v5.6): not text.
@@ -39,9 +49,10 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
                 if p.chars().any(char::is_alphanumeric) {
                     last.tw = t;
                 }
-                last.lp = k.logp;
+                last.lp += k.logp;
+                last.n += 1;
             }
-            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, lp: k.logp, ts: alloc::vec![(0, t)], join: false }),
+            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, lp: k.logp, n: 1, ts: alloc::vec![(0, t)], join: false }),
         }
     }
     out.retain(|w| !w.w.is_empty());
@@ -124,7 +135,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
             let (b0, b1) = (ch[x].0, ch[y - 1].0);
             let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
             let (t, te) = (time(b0), time(b1));
-            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, n: w.n, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
         }
     }
     out
@@ -160,7 +171,7 @@ fn char_units(w: W, out: &mut Vec<W>) {
         let (b0, b1) = (ch[x].0, ch[y - 1].0);
         let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
         let (t, te) = (time(b0), time(b1));
-        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, n: w.n, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
     }
 }
 
@@ -321,6 +332,22 @@ mod tests {
     fn bq(s: &str) -> String {
         let ws = s.split(' ').map(|w| W { w: w.into(), ..W::default() }).collect();
         balance_quotes(ws).iter().map(|w| w.w.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn word_confidence() {
+        let pieces: Vec<String> = ["<blk>", "▁he", "llo", ",", "▁world", "<eou>"].iter().map(|s| String::from(*s)).collect();
+        let tok = |id, frame, p: f32| Token { id, frame, logp: p.ln() };
+        // "hello," from three tokens
+        let ws = words(&pieces, &[tok(1, 0, 0.9), tok(2, 1, 0.5), tok(3, 2, 1.0), tok(4, 5, 0.8)], 0.0);
+        assert_eq!(ws.len(), 2);
+        assert_eq!((ws[0].w.as_str(), ws[0].n), ("hello,", 3));
+        assert!((ws[0].conf() - (0.9f32 * 0.5 * 1.0).cbrt()).abs() < 1e-3);
+        assert!((ws[1].conf() - 0.8).abs() < 1e-3);
+        assert_eq!(W::default().conf(), 1.0);
+        // units cut from a word keep its confidence
+        let zh = W { w: "你好".into(), lp: 0.5f32.ln(), n: 1, ts: alloc::vec![(0, 0.0)], ..W::default() };
+        assert!(units(alloc::vec![zh], Units::Char).iter().all(|u| (u.conf() - 0.5).abs() < 1e-3));
     }
 
     #[test]

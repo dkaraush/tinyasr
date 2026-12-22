@@ -1303,6 +1303,18 @@ impl IhCache {
 /// Most zero-duration tokens on one frame in TDT greedy before it is forced on (the server scorer's max_sym).
 const TDT_MAX_SYM: usize = 5;
 
+/// Merges `hy` into `o`, a hypothesis with the same text: the probabilities add (log-add); the alignment kept (token
+/// frames and log-probabilities, with its decoder state) is the more probable one's, so that word times and
+/// confidences come from the path that carries the text, not from whichever was found first. The text is the same,
+/// and so is the context graph state (a function of the tokens).
+fn merge(o: &mut Hyp, hy: Hyp) {
+    let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
+    if hy.logp > o.logp {
+        *o = hy;
+    }
+    o.logp = a + (1.0 + exp(b - a)).ln();
+}
+
 /// One beam-search hypothesis: decoder state, total log-probability, tokens, context graph state.
 #[derive(Clone)]
 pub struct Hyp {
@@ -2199,8 +2211,7 @@ impl Model {
                     hy.pending = true;
                 }
                 if let Some(o) = next.iter_mut().find(|o| o.toks.len() == hy.toks.len() && o.toks.iter().zip(&hy.toks).all(|(a, b)| a.id == b.id)) {
-                    let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
-                    o.logp = a + (1.0 + exp(b - a)).ln();
+                    merge(o, hy);
                 } else {
                     next.push(hy);
                 }
@@ -2235,8 +2246,7 @@ impl Model {
         // merge `hy` into `list` (log-add on equal text)
         let push = |list: &mut Vec<Hyp>, hy: Hyp| {
             if let Some(o) = list.iter_mut().find(|o| same(o, &hy)) {
-                let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
-                o.logp = a + (1.0 + exp(b - a)).ln();
+                merge(o, hy);
             } else {
                 list.push(hy);
             }

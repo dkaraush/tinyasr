@@ -133,13 +133,15 @@ fn words(ws: &[Word], o: &mut String) {
         push_fixed(o, w.start, 2);
         o.push_str(",\"end\":");
         push_fixed(o, w.end, 2);
+        o.push_str(",\"conf\":");
+        push_fixed(o, w.conf, 3);
         o.push_str(if w.join { ",\"join\":true}" } else { "}" });
     }
     o.push(']');
 }
 
 /// Events as a JSON array: {"type": "commit", "words": [...]}, {"type": "partial", "open": [...], "tail": [...]},
-/// {"type": "language", "lang": "en"}, {"type": "eou", "at": s, "p": P}; a word is {"text", "start", "end"} plus "join": true when it is written without a
+/// {"type": "language", "lang": "en"}, {"type": "eou", "at": s, "p": P}; a word is {"text", "start", "end", "conf"} plus "join": true when it is written without a
 /// space before it (Khmer syllables, Chinese characters).
 pub fn events_json(ev: &[Event]) -> String {
     let mut o = String::from("[");
@@ -566,7 +568,7 @@ pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
     unsafe { f.as_ref() }.map_or(core::ptr::null(), |f| lang_str(f.m, f.f.lang()))
 }
 
-/// The next piece's final words (JSON array of {"text", "start", "end"}), or null when more audio is needed
+/// The next piece's final words (JSON array of {"text", "start", "end", "conf"}), or null when more audio is needed
 /// (before `tinyasr_file_finish`) or when all pieces have been emitted (after `tinyasr_file_finish`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
@@ -617,13 +619,23 @@ mod tests {
     #[test]
     fn events_json_formats_floats_and_escapes() {
         let ev = [
-            Event::Commit(vec![Word { text: "hi\t\"\\\n".into(), start: 0.0, end: 1.236, join: true }]),
+            Event::Commit(vec![Word { text: "hi\t\"\\\n".into(), start: 0.0, end: 1.236, join: true, conf: 1.0 }]),
             Event::Eou { at: 12.344, p: 0.9876 },
         ];
         let got = events_json(&ev);
         assert_eq!(
             got,
-            r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
+            r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"conf":1.000,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
+        );
+    }
+
+    #[test]
+    fn words_carry_conf() {
+        let w = |text: &str, conf| Word { text: text.into(), start: 0.5, end: 0.9, join: false, conf };
+        let j = events_json(&[Event::Commit(vec![w("Hello,", 0.97), w("world", 0.4)])]);
+        assert_eq!(
+            j,
+            r#"[{"type":"commit","words":[{"text":"Hello,","start":0.50,"end":0.90,"conf":0.970},{"text":"world","start":0.50,"end":0.90,"conf":0.400}]}]"#
         );
     }
 }
