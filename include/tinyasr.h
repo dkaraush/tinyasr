@@ -150,6 +150,11 @@ const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code 
  * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
+/* While on, the open text stays one piece: no cut at an end of utterance, a silence or a sentence end (until it passes
+ * 20 s). For what is said with pauses but is one thing, such as a dictated phone number: a cut inside it can repeat or
+ * drop the digit at the seam. Turn it off after it: re-decodes take longer meanwhile. beam: the least beam width of the
+ * re-decodes while on (0: the session's own). */
+void tinyasr_session_set_hold(tinyasr_session *s, int on, uint32_t beam);
 void tinyasr_session_free(tinyasr_session *s);
 
 /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
