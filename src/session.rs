@@ -33,6 +33,8 @@ pub(crate) const PAD: i64 = 6;
 /// re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap after each one is
 /// twice its time (at most ~1/3 of real time).
 const REFRESH: i64 = 5120;
+/// Frames of silence (1 s) after which a sound with no words is taken for a noise.
+const LATE: i64 = 25;
 /// Frames of speech (0.2 s) a re-decode waits for when a sound begins.
 const ONSET: usize = 5;
 /// Frames of speech (0.4 s) behind words that stay when the next re-decode writes nothing.
@@ -78,6 +80,7 @@ pub struct Session<'m> {
     dec_len: i64,
     last_shown: String,
     finished: bool,
+    late: bool, // a sentence ended with no words yet: asked again at LATE
     ev: Vec<Event>,
     unfinished: bool, // in a pause the end-of-turn head says the speaker goes on after
     skip_stream: bool, // second-pass only (enabled dynamically when falling behind)
@@ -130,6 +133,7 @@ impl<'m> Session<'m> {
             dec_len: 0,
             last_shown: String::new(),
             finished: false,
+            late: false,
             ev: Vec::new(),
             unfinished: false,
             skip_stream: false,
@@ -482,6 +486,12 @@ impl<'m> Session<'m> {
         self.unfinished = false;
         self.turn0 = self.pos;
         let Some(last) = self.open.last_mut() else {
+            // the stream writes a word up to ~0.7 s after it was said, and the re-decode can go blank on a very short
+            // one: ask again at LATE before the audio is dropped
+            if !core::mem::replace(&mut self.late, false) && self.quiet < LATE {
+                self.late = true;
+                return;
+            }
             // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
             // region, it would be decoded again with the next sentence, and the model writes words on it
             self.open0 = self.pos - FR;
@@ -599,6 +609,11 @@ impl<'m> Session<'m> {
             self.quiet = q - 1;
         }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
+        if voiced {
+            self.late = false;
+        } else if self.late && self.quiet == LATE {
+            self.end_sentence();
+        }
         self.vf.push(voiced);
         if voiced {
             self.full_dirty = true;
