@@ -203,7 +203,7 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            self.stoks.extend(self.stream.finish());
         }
         self.redecode(true);
         self.close_last();
@@ -349,6 +349,16 @@ impl<'m> Session<'m> {
         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
         let b = self.pos / FR; // frames (cuts and the buffer are frame aligned)
         if b * FR - self.open0 < SR / 5 {
+            return;
+        }
+        // A late full stop can trigger a refresh even after the last sentence was frozen.
+        // Don't decode an empty pause as another sentence, including at finish. A word
+        // from the stream is enough to keep short speech the VAD might have missed.
+        if !self.spoke && self.open.is_empty() && !self.stream_words().iter().any(|w| {
+            w.t >= self.open0 as f64 / SR as f64 && w.w.chars().any(char::is_alphanumeric)
+        }) {
+            self.full_dirty = false;
+            self.ntok = self.stoks.len();
             return;
         }
         let (x, map) = {
