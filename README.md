@@ -3,7 +3,7 @@
 **tinyasr** is a lightweight speech recognition library and collection of quantized INT4 models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly).
 
 **Live Web Demo**: https://dkaraush.github.io/tinyasr/web/
-
+         
 **HuggingFace**: https://huggingface.co/TelegramMessenger/TinyASR
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
@@ -68,7 +68,7 @@ cargo build --release --features c-api
     <tr><td align="right">34.2 MiB</td><td>Bengali</td><td align="right"><b>14.4 / 4.6</b></td><td align="right">—</td><td align="right">71.4 / 19.8</td><td align="right">—</td><td align="right"><b>9.9 / 2.6</b></td><td align="right">—</td><td align="right">69.3 / 19.1</td><td align="right">—</td></tr>
     <tr><td rowspan="2" align="right">29.9 MiB</td><td>Indonesian</td><td align="right"><b>5.9 / 1.9</b></td><td align="right">10.2 / 4.4</td><td align="right">—</td><td align="right">7.5 / 4.0</td><td align="right"><b>6.3 / 2.3</b></td><td align="right">9.9 / 4.9</td><td align="right">—</td><td align="right">8.2 / 4.0</td></tr>
     <tr><td>Malay</td><td align="right"><b>8.5 / 2.5</b></td><td align="right">—</td><td align="right">—</td><td align="right">13.7 / 5.4</td><td align="right"><b>4.9 / 1.4</b></td><td align="right">—</td><td align="right">—</td><td align="right">5.2 / 1.6</td></tr>
-    <tr><td rowspan="3" align="right">37.0 MiB</td><td>Japanese (Kanji + Kana)</td><td align="right">7.7</td><td align="right">11.9</td><td align="right"><b>6.2</b></td><td align="right">9.5</td><td align="right">15.1</td><td align="right">19.8</td><td align="right"><b>14.6</b></td><td align="right">18.4</td></tr>
+    <tr><td rowspan="3" align="right">37.0 MiB</td><td>Japanese (Kanji + Kana)</td><td align="right">7.7</td><td align="right">11.9</td><td align="right"><b>6.2</b></td><td align="right">9.5</td><td align="right">15.1</td><td align="right">19.8</td><td align="right"><b>14.6</b></td><td align="right">18.4</td></tr>           
     <tr><td>Japanese (Hiragana)</td><td align="right"><b>5.4</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right"><b>16.4</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
     <tr><td>Japanese (Katakana)</td><td align="right"><b>5.4</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right"><b>16.3</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
     <tr><td rowspan="4" align="right">37.0 MiB</td><td>Telugu</td><td align="right"><b>21.2 / 5.9</b></td><td align="right">—</td><td align="right">61.1 / 15.3</td><td align="right">—</td><td align="right"><b>36.3 / 7.7</b></td><td align="right">—</td><td align="right">65.9 / 13.7</td><td align="right">—</td></tr>
@@ -79,7 +79,7 @@ cargo build --release --features c-api
     <tr><td>Azerbaijani</td><td align="right"><b>10.6 / 3.1</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right"><b>10.7 / 2.0</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
     <tr><td align="right">37.9 MiB</td><td>Cantonese</td><td align="right">11.1</td><td align="right">—</td><td align="right"><b>8.8</b></td><td align="right">10.1</td><td align="right"><b>6.8</b></td><td align="right">—</td><td align="right">9.5</td><td align="right">9.7</td></tr>
     <tr><td align="right">35.1 MiB</td><td>Vietnamese</td><td align="right"><b>6.8 / 4.0</b></td><td align="right">9.9 / 6.2</td><td align="right">—</td><td align="right">10.8 / 6.3</td><td align="right"><b>6.2 / 2.9</b></td><td align="right">13.2 / 7.7</td><td align="right">—</td><td align="right">7.7 / 4.5</td></tr>
-    <tr><td align="right">36.0 MiB</td><td>Korean</td><td align="right">5.5</td><td align="right">8.2</td><td align="right"><b>5.3</b></td><td align="right">8.5</td><td align="right"><b>5.1</b></td><td align="right">11.9</td><td align="right">6.4</td><td align="right">15.9</td></tr>
+    <tr><td align="right">36.0 MiB</td><td>Korean</td><td align="right">5.5</td><td align="right">8.2</td><td align="right"><b>5.3</b></td><td align="right">8.5</td><td align="right"><b>5.1</b></td><td align="right">11.9</td><td align="right">6.4</td><td align="right">15.9</td></tr>    
     <tr><td align="right">34.2 MiB</td><td>Persian</td><td align="right"><b>5.5 / 1.9</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right"><b>11.7 / 3.1</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
     <tr><td rowspan="5" align="right">36.5 MiB</td><td>Punjabi</td><td align="right"><b>16.6 / 6.9</b></td><td align="right">—</td><td align="right">61.6 / 20.1</td><td align="right">—</td><td align="right"><b>17.0 / 5.8</b></td><td align="right">—</td><td align="right">55.7 / 16.7</td><td align="right">—</td></tr>
     <tr><td>Sinhala</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
