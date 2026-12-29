@@ -147,7 +147,7 @@ const char *tinyasr_session_finish(tinyasr_session *s);
 const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code for the session's language (valid while the models are loaded) */
 /* Context biasing from raw text (any may be NULL/empty): chat/contact title (highest priority), chat description/bio,
  * media caption. Common 1-piece words are filtered out automatically using the model's BPE vocabulary.
- * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
+ * score <= 0 uses the default (1.3). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
 void tinyasr_session_free(tinyasr_session *s);

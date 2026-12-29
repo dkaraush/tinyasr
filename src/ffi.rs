@@ -468,7 +468,7 @@ pub unsafe extern "C" fn tinyasr_session_lang(s: *const CSession) -> *const c_ch
 /// Set context biasing for a live session's full-context re-decodes from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (media caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_set_context(
     s: *mut CSession,
@@ -516,7 +516,7 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char,
 /// Set context biasing for a file transcription from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (video caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_set_context(
     f: *mut CFile,
