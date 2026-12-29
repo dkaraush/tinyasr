@@ -1,8 +1,9 @@
 //! Live recognition: the logic of the web demo's worker (asr/tinyzipf/web/demo_template.html).
 //!
 //! One streaming pass (320 ms chunks) over all the audio gives the live text; the "open" region (after the last
-//! frozen sentence) is re-decoded with full context at every short pause and every 0.32 s of new audio (less often on a
-//! slow device), with left context before it. Speech / silence: Silero VAD. A sentence ends when the model's
+//! frozen sentence) is re-decoded with full context, with left context before it, at every short pause and every
+//! 0.32 to 0.64 s of new audio (the longer the open sentence, the longer the wait; less often on a slow device and in
+//! `low_cpu`), preferably in the gap after a word. Speech / silence: Silero VAD. A sentence ends when the model's
 //! end-of-turn head says the speaker has finished (read at 0.24 s of silence, from a second pass over the turn; a "no"
 //! again at 0.48 s), after 3 s of silence anyway, or when the re-decode writes . ? ! and the next sentence has already
 //! started; `finish` freezes everything (the last sentence's end: see `close_last`). The language is fixed for the
@@ -29,10 +30,20 @@ const CTX: i64 = 4 * SR;
 const PAUSE: i64 = 8;
 /// Silence the end-of-turn head is asked after (0.24 s).
 pub(crate) const PAD: i64 = 6;
-/// Re-decode at least this often (0.32 s) while there is new audio: the stream's words are often corrected by the
-/// re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap after each one is
-/// twice its time (at most ~1/3 of real time).
+/// Re-decode this often (0.32 s) right after a cut while there is new audio: the stream's words are often
+/// corrected by the re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap
+/// after each one is twice its time (at most ~1/3 of real time).
 const REFRESH: i64 = 5120;
+/// A re-decode reads the whole open sentence, so the longer that is the longer the wait for the next one: a fifth of
+/// it, from `REFRESH` up to this (0.64 s). `low_cpu`: from twice `REFRESH` up to `REFRESH_MAX_LOW` (0.8 s). The length
+/// counts from the last cut, with the silence before the speech.
+const REFRESH_MAX: i64 = 2 * REFRESH;
+const REFRESH_MAX_LOW: i64 = 12800;
+/// Frames of quiet that look like the gap after a word (80 ms): a re-decode due soon (`DIP_OF` of the wait gone, and
+/// at least the shortest wait) runs there, where the last word is whole.
+const DIP: i64 = 2;
+/// Three fifths.
+const DIP_OF: (i64, i64) = (3, 5);
 /// How far a re-decode can move a word of the last one (s).
 const RETIMED: f64 = 0.5;
 /// Frames of speech (0.2 s) a re-decode waits for when a sound begins.
@@ -495,7 +506,9 @@ impl<'m> Session<'m> {
     /// stream; a dot is added if the model wrote none.
     fn end_sentence(&mut self) {
         let p0 = self.pos - self.quiet * FR; // where the pause began
-        if self.full_dirty || self.full_at < self.pos - FR || (self.blank && self.unwritten()) {
+        // low_cpu's passes before this one were greedy: only one just made stands
+        let greedy = self.opt.low_cpu && self.full_at < self.pos - FR;
+        if greedy || !stands(self.full_dirty, self.full_at, self.open0, p0) || (self.blank && self.unwritten()) {
             self.redecode(true);
         }
         let lim = p0 as f64 / SR as f64 + 0.5;
@@ -631,19 +644,36 @@ impl<'m> Session<'m> {
         if self.stoks.len() > self.ntok {
             self.full_dirty = true; // the stream heard something even if the VAD did not say so
         }
-        // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
-        let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
+        // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
+        let waited = self.pos - self.full_at;
         if self.full_dirty
             && !onset
-            && (self.pos - self.full_at) as f64 >= self.gap
-            && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
+            && !self.eou // `end_sentence` re-decodes at 0.48 s anyway
+            && waited as f64 >= self.gap
+            && due(self.pos - self.open0, waited, self.quiet, self.opt.low_cpu)
         {
             self.redecode(false);
         }
         self.display();
     }
+}
+
+/// Whether a sentence's end (its pause began at sample `p0`) can keep the last re-decode's text: nothing new was heard
+/// since, and that pass of this sentence (open since `open0`) heard a pause after the last word. One over a shorter
+/// silence may have cut the word's end off.
+fn stands(full_dirty: bool, full_at: i64, open0: i64, p0: i64) -> bool {
+    !full_dirty && full_at > open0 && full_at >= p0 + PAUSE * FR
+}
+
+/// Whether the open sentence (`open` samples) is due for a re-decode, `waited` samples after the last one, with `quiet`
+/// frames of silence behind: at a pause, after the wait its length asks for, or a little before that in the gap after
+/// a word.
+fn due(open: i64, waited: i64, quiet: i64, low_cpu: bool) -> bool {
+    let (shortest, longest) = if low_cpu { (REFRESH * 2, REFRESH_MAX_LOW) } else { (REFRESH, REFRESH_MAX) };
+    let wait = (open / 5).clamp(shortest, longest);
+    quiet >= PAUSE || waited >= wait || (quiet == DIP && waited >= (wait * DIP_OF.0 / DIP_OF.1).max(shortest))
 }
 
 /// The stream's words `tw` without its copies at their start of the `last` words before them (normalized, the last one
@@ -765,6 +795,37 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    /// The wait for a re-decode grows with the open sentence, between its bounds; a pause or the gap after a word
+    /// shortens it, never under the shortest wait.
+    #[test]
+    fn redecode_waits() {
+        let s = |v: f64| (v * SR as f64) as i64;
+        // (open sentence s, low_cpu, wait s)
+        for (open, low, wait) in [(0.5, false, 0.32), (1.6, false, 0.32), (2.4, false, 0.48), (30.0, false, 0.64), (1.0, true, 0.64), (3.6, true, 0.72), (30.0, true, 0.8)] {
+            assert!(due(s(open), s(wait), 0, low), "{open} {low}");
+            assert!(!due(s(open), s(wait) - FR, 0, low), "{open} {low}");
+            assert!(due(s(open), 0, PAUSE, low), "a pause {open}");
+        }
+        // the gap after a word: from three fifths of the wait, exactly at 2 quiet frames
+        assert!(due(s(30.0), s(0.64) * 3 / 5, DIP, false));
+        assert!(!due(s(30.0), s(0.64) * 3 / 5 - FR, DIP, false));
+        assert!(!due(s(30.0), s(0.64) * 3 / 5, DIP + 1, false));
+        assert!(!due(s(1.0), REFRESH - FR, DIP, false));
+        assert!(!due(s(1.0), 2 * REFRESH - FR, DIP, true));
+    }
+
+    /// A sentence's end keeps the last re-decode's text only if that pass heard a pause after the last word and
+    /// nothing was heard since.
+    #[test]
+    fn a_sentence_end_hears_the_last_word_out() {
+        let p0 = 100 * FR; // where the pause began
+        assert!(stands(false, p0 + PAUSE * FR, 0, p0));
+        assert!(!stands(false, p0 + (PAUSE - 1) * FR, 0, p0)); // the word's end may be cut off
+        assert!(!stands(false, p0 + 2 * FR, 0, p0));
+        assert!(!stands(true, p0 + PAUSE * FR, 0, p0)); // something new was heard
+        assert!(!stands(false, p0 + PAUSE * FR, p0 + PAUSE * FR, p0)); // no pass over this sentence yet
+    }
 
     /// A re-decode that leaves out the start of the open sentence does not take a phrase away, however many new words it
     /// wrote after it (measured on a noisy Ukrainian dictation); one word less is a correction.
