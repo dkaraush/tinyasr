@@ -1,5 +1,6 @@
 //! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64; elsewhere it is written so LLVM
-//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). Integer weights (`Quant`): see below.
+//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64); with the `accelerate` feature on Apple targets, `Packed`
+//! products go to Accelerate instead (`accelerate.rs`). Integer weights (`Quant`): see below.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -23,17 +24,26 @@ const MB: usize = 64; // rows per cache block
 #[cfg(target_arch = "x86_64")]
 const SMALL: usize = 16;
 
+/// `Packed` products on Accelerate.
+const ACCELERATE: bool = cfg!(all(feature = "accelerate", target_vendor = "apple"));
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+mod accelerate;
+
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
-/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
+/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions). With Accelerate: the
+/// n x k rows.
 pub struct Packed {
     pub n: usize,
     pub k: usize,
-    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
+    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded (Accelerate: n x k)
 }
 
 impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
+        if ACCELERATE {
+            return Packed { n, k, data: b[..n * k].to_vec() };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
             let (panel, l) = (j / NR, j % NR);
@@ -46,6 +56,11 @@ impl Packed {
 
     /// From a (n x k) row slice at column offset `col0` inside rows of stride `stride`.
     pub fn from_strided_rows(b: &[f32], n: usize, k: usize, stride: usize, col0: usize) -> Packed {
+        if ACCELERATE {
+            let mut data = Vec::with_capacity(n * k);
+            (0..n).for_each(|j| data.extend_from_slice(&b[j * stride + col0..j * stride + col0 + k]));
+            return Packed { n, k, data };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
             let (panel, l) = (j / NR, j % NR);
@@ -64,6 +79,11 @@ impl Packed {
 
     /// From a (k x n) column slice at offset `col0` inside rows of stride `stride`.
     pub fn from_strided_cols(b: &[f32], k: usize, n: usize, stride: usize, col0: usize) -> Packed {
+        if ACCELERATE {
+            let mut data = Vec::with_capacity(n * k);
+            (0..n).for_each(|j| data.extend((0..k).map(|p| b[p * stride + col0 + j])));
+            return Packed { n, k, data };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         let np = n / NR;
         for p in 0..k {
@@ -101,8 +121,14 @@ pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mu
     gemm_rows(&a[..m * b.k], b, bias, out);
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     blocked(a, b, bias, out);
+}
+
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    accelerate::gemm_rows(a, &b.data, b.n, b.k, bias, out);
 }
 
 /// Weights as panels of NR output columns, k-major inside a panel (see `Packed`).
@@ -5851,6 +5877,47 @@ mod tests {
         }
     }
 
+    /// `gemm` / `gemm_into` of every `Packed` constructor against the f64 product, for the shape classes a pass uses:
+    /// one row, fewer rows than a micro-tile, columns not a multiple of the panel width, k from 1 up.
+    #[test]
+    fn gemm_matches_the_reference() {
+        let mut seed = 13;
+        for &(m, n, k) in &[(1, 37, 64), (3, 5, 7), (6, 16, 16), (7, 1, 3), (37, 50, 64), (130, 17, 1), (65, 384, 384), (250, 250, 32)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| rnd(&mut seed)).collect(); // n x k
+            let t: Vec<f32> = (0..k * n).map(|i| w[(i % n) * k + i / n]).collect(); // k x n
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            // the same weights inside wider rows
+            let (stride, col0) = (k + 5, 2);
+            let mut rows = vec![f32::NAN; n * stride];
+            (0..n).for_each(|j| rows[j * stride + col0..][..k].copy_from_slice(&w[j * k..(j + 1) * k]));
+            let (cstride, ccol0) = (n + 3, 1);
+            let mut cols = vec![f32::NAN; k * cstride];
+            (0..k).for_each(|p| cols[p * cstride + ccol0..][..n].copy_from_slice(&t[p * n..(p + 1) * n]));
+            let packed = [
+                Packed::from_rows(&w, n, k),
+                Packed::from_strided_rows(&rows, n, k, stride, col0),
+                Packed::from_cols(&t, k, n),
+                Packed::from_strided_cols(&cols, k, n, cstride, ccol0),
+            ];
+            for b in [None, Some(&bias[..])] {
+                for packed in &packed {
+                    let got = gemm(&a, m, packed, b);
+                    let mut into = vec![f32::NAN; m * n]; // written whole
+                    gemm_into(&a, m, packed, b, &mut into);
+                    assert!(got == into, "m{m} n{n} k{k}");
+                    for i in 0..m {
+                        for j in 0..n {
+                            let want = (0..k).map(|p| a[i * k + p] as f64 * w[j * k + p] as f64).sum::<f64>() + b.map_or(0.0, |b| b[j] as f64);
+                            let g = got[i * n + j] as f64;
+                            assert!((g - want).abs() <= 1e-6 * k as f64 + 1e-6, "m{m} n{n} k{k} ({i}, {j}): {g} vs {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn quantf_matches_f32() {
         let mut seed = 7;
@@ -5863,7 +5930,7 @@ mod tests {
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
             let (got, want) = (q.gemm(&a, m, Some(&bias)), gemm(&a, m, &Packed::from_rows(&dense, n, k), Some(&bias)));
             for (g, w) in got.iter().zip(&want) {
-                if m > 8 {
+                if m > 8 && !ACCELERATE {
                     assert_eq!(g, w);
                 } else {
                     assert!((g - w).abs() < 1e-5 * (1.0 + w.abs()) * k as f32, "{g} vs {w}");
