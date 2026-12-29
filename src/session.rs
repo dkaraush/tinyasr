@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::Token;
+use crate::model::{FrontCache, Token};
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
@@ -87,6 +87,7 @@ pub struct Session<'m> {
     skip_stream: bool, // second-pass only (enabled dynamically when falling behind)
     stream_secs: f64,  // cumulative wall time spent in stream.accept()
     stream_aud: i64,   // cumulative samples passed to stream.accept()
+    front: FrontCache, // what the last re-decode computed before the encoder
     open_ends: Vec<(f64, String)>, // sentence ends the last re-decode wrote (end s, word)
     prev_ends: Vec<(f64, String)>, // and the one before it
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
@@ -141,6 +142,7 @@ impl<'m> Session<'m> {
             skip_stream: false,
             stream_secs: 0.0,
             stream_aud: 0,
+            front: FrontCache::default(),
             open_ends: Vec::new(),
             prev_ends: Vec::new(),
             last_frozen: Vec::new(),
@@ -378,7 +380,7 @@ impl<'m> Session<'m> {
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !last { 1 } else { self.opt.beam };
-        let mut tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
+        let mut tk = self.m.asr.full_cached(&x, self.lang, beam, true, self.ctx_graph.as_ref(), &mut self.front);
         let mut once = None;
         // on noisy speech the beam can take silence for the likeliest text of a whole sentence, where a greedy search
         // writes it. In a sentence's last pass that would lose what was said since the one before (or leave a word the
@@ -387,7 +389,7 @@ impl<'m> Session<'m> {
         let writes = |t: &Token| t.id != EOU_TOKEN && map[(t.frame as usize).min(map.len() - 1)] * FR >= self.open0;
         if self.again(last, tk.iter().any(writes)) {
             once = self.now();
-            tk = self.m.asr.full(&x, self.lang, 1, true, self.ctx_graph.as_ref());
+            tk = self.m.asr.full_cached(&x, self.lang, 1, true, self.ctx_graph.as_ref(), &mut self.front);
         }
         self.blank = !tk.iter().any(writes);
         self.said &= self.blank;
