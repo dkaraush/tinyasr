@@ -27,6 +27,8 @@ cargo build --release --features c-api
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
 ```
 
+See the [SwiftUI microphone example](ios/) for streaming transcription on iPhone.
+
 ### Models
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
