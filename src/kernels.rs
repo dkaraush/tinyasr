@@ -1403,6 +1403,10 @@ pub fn tanh(x: f32) -> f32 {
 // 16-byte vectors of 4 outputs x those 4 k ([o0: k..k+4 | o1 | o2 | o3], then o4..o7) - the operand of `sdot` by
 // element, which multiplies them by 4 k of one activation row (a lane) into the 4 outputs' sums. int4: one vector per
 // 4 outputs and 8 k, low nibbles the 4 k at k, high nibbles those at k + 4. Activations: plain int8 rows (`pack_rows`).
+//
+// Plain NEON (no dotprod) takes the same driver for int4 weights (`Lay::Col4`): 8 outputs side by side per k, `mla` by
+// element of one activation into them with int16 accumulators (8 products an instruction, no `sadalp` per step). int8
+// weights on plain NEON stay in the pair layout: only two of their products fit an int16.
 
 /// How `Quant` multiplies, picked once from the CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1593,6 +1597,9 @@ enum Lay {
     Pair,
     /// Panels of 8 outputs, 4 outputs x 4 k per vector (`sdot` by element).
     Dot4,
+    /// int4 on plain NEON: panels of 8 outputs, 8 outputs x 4 k per vector (`mla` by element). Per 4 k: 8 bytes with
+    /// the k at +0 (low nibbles) and +1 (high), output by output, then 8 bytes with +2 and +3.
+    Col4,
 }
 
 impl Lay {
@@ -1610,6 +1617,7 @@ fn place(lay: Lay, int4: bool, o: usize, kk: usize) -> (usize, bool) {
         (Lay::Pair, true) => ((o / 2) * 16 + (o % 2) * 8 + (kk / 16) * 64 + kk % 8, (kk / 8) % 2 == 1),
         (Lay::Dot4, false) => ((kk / 4) * 32 + (o / 4) * 16 + (o % 4) * 4 + kk % 4, false),
         (Lay::Dot4, true) => ((kk / 8) * 32 + (o / 4) * 16 + (o % 4) * 4 + kk % 4, (kk / 4) % 2 == 1),
+        (Lay::Col4, _) => ((kk / 4) * 16 + (kk % 4 / 2) * 8 + o, kk % 2 == 1),
     }
 }
 
@@ -1623,7 +1631,11 @@ impl Quant {
     /// From codes (int8 values, or int4 in -8..=7) and the scale of each (row, group); `group` divides k and is a
     /// multiple of 16.
     pub fn new(n: usize, k: usize, group: usize, int4: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
-        let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
+        let lay = match path() {
+            Path::Dot => Lay::Dot4,
+            Path::Neon if int4 && cfg!(target_arch = "aarch64") => Lay::Col4,
+            _ => Lay::Pair,
+        };
         Quant::with_layout(n, k, group, int4, lay, code, scale)
     }
 
@@ -1734,7 +1746,7 @@ impl Quant {
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
-        if !matches!(path, Path::F32 | Path::X86) && self.lay == Lay::Dot4 {
+        if !matches!(path, Path::F32 | Path::X86) && self.lay != Lay::Pair {
             return self.gemm4(a, m, bias, wide);
         }
         let mut out = crate::pool::any(m * self.n); // every value is written (blocks of rows, or groups of columns)
@@ -2123,7 +2135,7 @@ impl Quant {
         let mut jp = jp0;
         #[cfg(target_arch = "aarch64")]
         #[allow(unsafe_code)]
-        if (rows == 1 || rows == 2) && k % g == 0 {
+        if self.lay == Lay::Dot4 && (rows == 1 || rows == 2) && k % g == 0 {
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
@@ -2133,7 +2145,7 @@ impl Quant {
                 assert!((rows - 1) * stride + j0 - c0 + 16 <= out.len());
                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
-                // SAFETY: all slices and bounds are asserted above; dotprod is enabled on this path.
+                // SAFETY: all slices and bounds are asserted above; the `sdot` layout is built only where there is dotprod.
                 unsafe {
                     let op = out[j0 - c0..].as_mut_ptr();
                     let bp = bias[j0..].as_ptr();
@@ -2170,11 +2182,13 @@ impl Quant {
                 let (op, st) = if cols < 8 { (part.as_mut_ptr(), 8) } else { (out[j0 - c0..].as_mut_ptr(), stride) };
                 assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
                 assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k % g == 0);
-                // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`); `rows` rows of k codes in
-                // q and of ng scales in sa (asserted above the loop), the panel's weights and scales, 8 bias values and
-                // rows of 8 outputs `st` apart from op (asserted here).
+                // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`), `Col4` is int4 and plain
+                // NEON; `rows` rows of k codes in q and of ng scales in sa (asserted above the loop), the panel's weights
+                // and scales, 8 bias values and rows of 8 outputs `st` apart from op (asserted here).
                 unsafe {
-                    if self.int4 {
+                    if self.lay == Lay::Col4 {
+                        neon::panel_col(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
+                    } else if self.int4 {
                         neon::panel4::<true>(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
                     } else {
                         neon::panel4::<false>(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
@@ -2931,6 +2945,99 @@ mod neon {
                     let x = *sa.add(r * ng + c);
                     accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
                     accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+                }
+            }
+            let (b0, b1) = (vld1q_f32(bias), vld1q_f32(bias.add(4)));
+            for r in 0..R {
+                vst1q_f32(out.add(r * stride), vaddq_f32(accf[r][0], b0));
+                vst1q_f32(out.add(r * stride + 4), vaddq_f32(accf[r][1], b1));
+            }
+        }
+    }
+
+    macro_rules! mla_lane {
+        ($acc:expr, $w:expr, $a:expr, $l:literal) => {
+            // mla by element: the intrinsic (`vmlaq_laneq_s16`) of two sign-extended int8 vectors is turned back into
+            // dup + smlal + smlal2. The element form takes v0..v15.
+            core::arch::asm!(concat!("mla {acc:v}.8h, {w:v}.8h, {a:v}.h[", $l, "]"), acc = inout(vreg) $acc, w = in(vreg) $w, a = in(vreg_low16) $a, options(pure, nomem, nostack))
+        };
+    }
+
+    /// Plain NEON, int4 in the `Col4` layout: `rows` rows x one panel of 8 outputs, 8 rows per `col4` while they last
+    /// (then 4, 2, 1): row r's sums + bias at out + r * stride. The sums of the other paths.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn panel_col(q: *const i8, sa: *const f32, rows: usize, w: *const u8, sw: *const f32, k: usize, ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize) {
+        let mut r = 0;
+        // SAFETY: as `panel4`, the panel in the `Col4` layout.
+        unsafe {
+            macro_rules! go {
+                ($n:literal) => {{
+                    col4::<$n>(q.add(r * k), sa.add(r * ng), w, sw, k, ng, g, bias, out.add(r * stride), stride);
+                    r += $n;
+                }};
+            }
+            while r < rows {
+                match rows - r {
+                    8.. => go!(8),
+                    4..8 => go!(4),
+                    2..4 => go!(2),
+                    _ => go!(1),
+                }
+            }
+        }
+    }
+
+    /// R (1, 2, 4, 8) rows x 8 outputs: per 8 k each row's 8 codes widened to int16, used by lane against one vector
+    /// of 8 outputs' codes (`mla` by element, 8 products), two int16 accumulators per row (with one, the `mla`s of few
+    /// rows wait for each other). A product is at most 127 * 8 (`quant8`, `quant16` keep |a| <= 127), so an int16 takes
+    /// 32 k; then the accumulators are added into int32. The int32 sum is shifted left by 4 (the other paths multiply
+    /// codes times 16).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn col4<const R: usize>(a: *const i8, sa: *const f32, w: *const u8, sw: *const f32, k: usize, ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize) {
+        // SAFETY: the caller (`panel_col`) guarantees R rows of k activations and ng scales each, a panel of 4k bytes,
+        // 8 bias values and R rows of 8 outputs; g is a multiple of 16, so every read of 8 k and 16 bytes is inside.
+        unsafe {
+            let mut accf = [[vdupq_n_f32(0.0); 2]; R];
+            for c in 0..ng {
+                let mut acc = [[vdupq_n_s32(0); 2]; R];
+                let mut kk = c * g;
+                while kk < (c + 1) * g {
+                    let end = ((c + 1) * g).min(kk + 32);
+                    let mut short = [[vdupq_n_s16(0); 2]; R];
+                    while kk < end {
+                        let av: [int16x8_t; R] = core::array::from_fn(|r| vmovl_s8(vld1_s8(a.add(r * k + kk))));
+                        macro_rules! four {
+                            ($v:expr, $l0:literal, $l1:literal, $l2:literal, $l3:literal) => {{
+                                let v = vld1q_s8(w.add($v) as *const i8);
+                                let (lo, hi) = (vshrq_n_s8::<4>(vshlq_n_s8::<4>(v)), vshrq_n_s8::<4>(v));
+                                let (w0, w2) = (vmovl_s8(vget_low_s8(lo)), vmovl_high_s8(lo));
+                                let (w1, w3) = (vmovl_s8(vget_low_s8(hi)), vmovl_high_s8(hi));
+                                for r in 0..R {
+                                    let [mut s, mut t] = short[r];
+                                    mla_lane!(s, w0, av[r], $l0);
+                                    mla_lane!(t, w1, av[r], $l1);
+                                    mla_lane!(s, w2, av[r], $l2);
+                                    mla_lane!(t, w3, av[r], $l3);
+                                    short[r] = [s, t];
+                                }
+                            }};
+                        }
+                        four!(kk * 4, 0, 1, 2, 3);
+                        four!(kk * 4 + 16, 4, 5, 6, 7);
+                        kk += 8;
+                    }
+                    for r in 0..R {
+                        let s = vaddq_s16(short[r][0], short[r][1]);
+                        acc[r][0] = vaddw_s16(acc[r][0], vget_low_s16(s));
+                        acc[r][1] = vaddw_high_s16(acc[r][1], s);
+                    }
+                }
+                let (s0, s1) = (vld1q_f32(sw.add(c * 8)), vld1q_f32(sw.add(c * 8 + 4)));
+                for r in 0..R {
+                    let x = *sa.add(r * ng + c);
+                    accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(vshlq_n_s32::<4>(acc[r][0])), vmulq_n_f32(s0, x));
+                    accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(vshlq_n_s32::<4>(acc[r][1])), vmulq_n_f32(s1, x));
                 }
             }
             let (b0, b1) = (vld1q_f32(bias), vld1q_f32(bias.add(4)));
@@ -5621,6 +5728,40 @@ mod tests {
                 for l in 0..NR.min(n - jp * NR) {
                     for p in 0..k {
                         assert_eq!(pnl[p * NR + l], dense[(jp * NR + l) * k + p]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The plain NEON int4 layout (`Col4`, `mla` by element into int16) gives the bits of the pair layout's kernels:
+    /// every row-count tail of the kernel, a narrow last panel, groups longer than one int16 flush, and the codes and
+    /// activations that fill the int16 accumulators most.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_int4_columns_same_bits() {
+        if !matches!(path(), Path::Neon | Path::Dot | Path::Mmla) {
+            return; // TINYASR_KERNEL=scalar / f32: the pair layout then rounds differently
+        }
+        let mut seed = 7;
+        for &(n, k, g) in &[(8, 64, 64), (19, 384, 64), (16, 256, 128), (9, 512, 512), (7, 32, 16)] {
+            for extreme in [false, true] {
+                let codes: Vec<i8> = (0..n * k).map(|_| if extreme { -8 } else { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 }).collect();
+                let scales: Vec<f32> = (0..n * k / g).map(|_| 0.01 + rnd(&mut seed).abs() * 0.05).collect();
+                let new = |lay| Quant::with_layout(n, k, g, true, lay, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+                let (pair, col) = (new(Lay::Pair), new(Lay::Col4));
+                for j in 0..n {
+                    for p in 0..k {
+                        assert_eq!(col.at(j, p).0, pair.at(j, p).0, "layout ({j}, {p})");
+                    }
+                }
+                for m in [1, 2, 3, 4, 7, 8, 13, 33] {
+                    let a: Vec<f32> = (0..m * k).map(|i| if extreme { if i / k % 2 == 0 { 1.0 } else { -1.0 } } else { rnd(&mut seed) }).collect();
+                    let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+                    let want = pair.gemm(&a, m, Some(&bias));
+                    let got = col.gemm4(&a, m, Some(&bias), false);
+                    for i in 0..m * n {
+                        assert_eq!(got[i].to_bits(), want[i].to_bits(), "n{n} k{k} g{g} m{m} extreme {extreme} [{i}]: {} vs {}", got[i], want[i]);
                     }
                 }
             }
