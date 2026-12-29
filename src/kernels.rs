@@ -1656,6 +1656,40 @@ impl Quant {
         (v, self.s[(jp * (self.k / self.group) + kk / self.group) * wd + o])
     }
 
+    /// The weights as f32, row j those of output j (n x k).
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    fn dense(&self) -> Vec<f32> {
+        // int4: runs of `R` weights in the low nibbles of `R` bytes, the next `R` in the high ones (`place`)
+        fn runs<const R: usize>(q: &Quant, j: usize, row: &mut [f32]) {
+            let (wd, pb) = (q.lay.width(), q.panel_bytes());
+            let (jp, o) = (j / wd, j % wd);
+            let (w, s) = (&q.w[jp * pb..(jp + 1) * pb], &q.s[jp * (q.k / q.group) * wd..]);
+            for (c, d) in row.chunks_exact_mut(q.group).enumerate() {
+                let s = s[c * wd + o];
+                for (i, d) in d.chunks_exact_mut(2 * R).enumerate() {
+                    let b = place(q.lay, true, o, c * q.group + 2 * R * i).0;
+                    let (lo, hi) = d.split_at_mut(R);
+                    for ((l, h), b) in lo.iter_mut().zip(hi).zip(&w[b..b + R]) {
+                        *l = (b << 4) as i8 as f32 * s;
+                        *h = (b & 0xf0) as i8 as f32 * s;
+                    }
+                }
+            }
+        }
+        let mut out = crate::pool::any(self.n * self.k); // every value is written
+        for (j, row) in out.chunks_exact_mut(self.k).enumerate() {
+            match (self.int4, self.lay) {
+                (true, Lay::Dot4) => runs::<4>(self, j, row),
+                (true, Lay::Pair) => runs::<8>(self, j, row),
+                _ => row.iter_mut().enumerate().for_each(|(kk, v)| {
+                    let (q, s) = self.at(j, kk);
+                    *v = q as f32 * s;
+                }),
+            }
+        }
+        out
+    }
+
     /// out (m x n) = a (m x k) * W^T (+ bias).
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
         self.gemm_as(a, m, bias, false)
@@ -4393,6 +4427,24 @@ impl Linear {
         }
     }
 
+    /// `apply` for language detection. With Accelerate, integer weights are widened to f32 for a product of enough
+    /// rows to pay for that (widening costs the same for one row as for many; 36 breaks even on an M4) and dropped
+    /// after it: fewer instructions, and the model stays int4 in memory.
+    pub fn apply_widened(&self, x: &[f32], m: usize) -> Vec<f32> {
+        #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+        if let (Weight::Int(q), true) = (&self.w, m >= 36) {
+            let w = q.dense();
+            let mut out = crate::pool::any(m * q.n); // every value is written
+            // blocks of rows: Accelerate starts threads of its own for a product of 30 s of audio in one call
+            for (x, out) in x[..m * q.k].chunks(512 * q.k).zip(out.chunks_mut(512 * q.n)) {
+                accelerate::gemm_rows(x, &w, q.n, q.k, self.b.as_deref(), out);
+            }
+            crate::pool::give(w);
+            return out;
+        }
+        self.apply(x, m)
+    }
+
     /// x: m rows of k.
     pub fn apply(&self, x: &[f32], m: usize) -> Vec<f32> {
         match &self.w {
@@ -5912,6 +5964,34 @@ mod tests {
                             let g = got[i * n + j] as f64;
                             assert!((g - want).abs() <= 1e-6 * k as f64 + 1e-6, "m{m} n{n} k{k} ({i}, {j}): {g} vs {want}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The weights widened for Accelerate are the ones the integer kernels multiply, in every layout.
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    #[test]
+    fn dense_weights_are_the_weights() {
+        let mut seed = 5;
+        for (n, k, g) in [(1, 16, 16), (7, 48, 16), (8, 64, 32), (21, 128, 64), (35, 192, 96)] {
+            for int4 in [false, true] {
+                for lay in [Lay::Pair, Lay::Dot4] {
+                    let codes: Vec<i8> = (0..n * k).map(|_| if int4 { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 } else { (rnd(&mut seed) * 128.0).floor().clamp(-128.0, 127.0) as i8 }).collect();
+                    let scales: Vec<f32> = (0..n * k / g).map(|_| 0.001 + rnd(&mut seed).abs() * 0.05).collect();
+                    let q = Quant::with_layout(n, k, g, int4, lay, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+                    let want: Vec<f32> = (0..n * k).map(|i| codes[i] as f32 * scales[i / g]).collect();
+                    assert!(q.dense().iter().zip(&want).all(|(a, b)| (a - b).abs() <= b.abs() * 1e-6), "{n} x {k}, groups of {g}, int4 {int4}");
+                    // the product, over more than one block of rows
+                    let m = 515;
+                    let b: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+                    let x: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+                    let y = Linear { w: Weight::Int(q), b: Some(b.clone()) }.apply_widened(&x, m);
+                    for (i, y) in y.iter().enumerate() {
+                        let (x, w) = (&x[i / n * k..][..k], &want[i % n * k..][..k]);
+                        let (sum, abs) = x.iter().zip(w).fold((b[i % n] as f64, 1.0), |(s, a), (x, w)| (s + *x as f64 * *w as f64, a + (x * w).abs() as f64));
+                        assert!((*y as f64 - sum).abs() <= abs * 1e-5, "{n} x {k}, value {i}: {y} {sum}");
                     }
                 }
             }
