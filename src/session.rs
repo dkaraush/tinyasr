@@ -16,7 +16,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
+use crate::text::{EOU_TOKEN, W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -33,6 +33,8 @@ pub(crate) const PAD: i64 = 6;
 /// re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap after each one is
 /// twice its time (at most ~1/3 of real time).
 const REFRESH: i64 = 5120;
+/// How far a re-decode can move a word of the last one (s).
+const RETIMED: f64 = 0.5;
 /// Frames of speech (0.2 s) a re-decode waits for when a sound begins.
 const ONSET: usize = 5;
 /// Frames of speech (0.4 s) behind words that stay when the next re-decode writes nothing.
@@ -64,6 +66,8 @@ pub struct Session<'m> {
     heard: usize, // frames of speech the last re-decode that wrote words had
     full_at: i64,
     full_dirty: bool,
+    blank: bool,    // the last re-decode wrote no word of the open sentence
+    said: bool,     // speech heard since the last one that did
     quiet: i64,
     vbuf: Vec<f32>,
     vst: VadState,
@@ -116,6 +120,8 @@ impl<'m> Session<'m> {
             heard: 0,
             full_at: 0,
             full_dirty: false,
+            blank: false,
+            said: false,
             quiet: 0,
             vbuf: Vec::new(),
             vst: VadState::new(),
@@ -203,9 +209,14 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         if !self.skip_stream {
-            self.stream.finish();
+            let rest = self.stream.finish();
+            self.stoks.extend(rest);
         }
         self.redecode(true);
+        if self.blank {
+            // as at any sentence's end: the words on screen that only the stream wrote
+            self.open.extend(self.stream_tail(false));
+        }
         self.close_last();
         self.commit(true);
         self.stoks.clear();
@@ -285,38 +296,41 @@ impl<'m> Session<'m> {
         self.out(ws, ws.iter().enumerate().map(|(i, w)| if i == 0 && self.ended { cap(&w.w) } else { w.w.clone() }), self.last_end)
     }
 
+    /// Whether to search a re-decode again, greedily (`last`: see [`Session::redecode`]; `wrote`: it wrote open words).
+    fn again(&self, last: bool, wrote: bool) -> bool {
+        last && !wrote && self.opt.beam > 1 && self.unwritten()
+    }
+
+    /// Whether words seem to have been said that the open text does not have: the stream wrote some, or without it (it
+    /// was dropped) the VAD heard more of a sentence that has words.
+    fn unwritten(&self) -> bool {
+        if self.skip_stream { self.said && !self.open.is_empty() } else { !self.stream_tail(false).is_empty() }
+    }
+
+    /// The stream's words after the open ones. `longer`: as in [`without_copies`].
+    fn stream_tail(&self, longer: bool) -> Vec<W> {
+        // after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for the end, the
+        // stream's words stay)
+        let o0 = self.open0 as f64 / SR as f64;
+        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+        let tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
+        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last (or the
+        // just-frozen) words can pass the time filter
+        if let Some(lw) = self.open.last() {
+            let last: Vec<String> = self.open[self.open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect();
+            without_copies(tw, &last, lw.te, longer)
+        } else if let Some((te, _)) = self.last_frozen.last() {
+            let last: Vec<String> = self.last_frozen.iter().map(|(_, w)| w.clone()).collect();
+            without_copies(tw, &last, *te, longer)
+        } else {
+            tw
+        }
+    }
+
     /// Frozen words go out once (commit); the open region and the live tail on every change.
     #[cold]
     fn display(&mut self) {
-        // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
-        // the end, the stream's words stay)
-        let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
-        let mut tw: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0).collect();
-        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
-        // a partial word piece like "дума" after "думаешь?") can pass the time filter and show twice. Stream words
-        // that repeat or prefix-match the last open (or just-frozen) words within 0.8 s go
-        let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
-            (Some(lw.te), self.open[self.open.len().saturating_sub(3)..].iter().map(|w| norm(&w.w)).collect())
-        } else if let Some((te, _)) = self.last_frozen.last() {
-            (Some(*te), self.last_frozen.iter().map(|(_, w)| w.clone()).collect())
-        } else {
-            (None, Vec::new())
-        };
-        if let Some(lw_te) = lw_te {
-            let (mut k, mut j) = (0, 0);
-            while k < tw.len() && tw[k].t < lw_te + 0.8 {
-                let nt = norm(&tw[k].w);
-                let Some(i) = last[j.min(last.len())..].iter().position(|w| {
-                    *w == nt || (!w.is_empty() && nt.chars().count() >= 2 && (w.starts_with(&nt) || nt.starts_with(w.as_str())))
-                }) else {
-                    break;
-                };
-                j += i + 1;
-                k += 1;
-            }
-            tw.drain(..k);
-        }
+        let tw = self.stream_tail(true);
         // the tail's first letter is capitalized as one string (the first word with a letter)
         let mut open = self.cap_first(&self.open);
         let from = open.last().map_or(self.last_end, |w| w.end as f64); // the tail goes on after the open words
@@ -343,7 +357,8 @@ impl<'m> Session<'m> {
         }
     }
 
-    fn redecode(&mut self, final_pass: bool) {
+    /// `last`: the sentence is over, no later pass can still write its words.
+    fn redecode(&mut self, last: bool) {
         // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a
         // re-decode, 4 s after a forced cut mid-sentence
         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
@@ -362,14 +377,28 @@ impl<'m> Session<'m> {
         let t0 = self.now();
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
-        let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
-        let secs = match (t0, self.now()) {
+        let beam = if self.opt.low_cpu && !last { 1 } else { self.opt.beam };
+        let mut tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
+        let mut once = None;
+        // on noisy speech the beam can take silence for the likeliest text of a whole sentence, where a greedy search
+        // writes it. In a sentence's last pass that would lose what was said since the one before (or leave a word the
+        // stream has half of: "ton" for "tonight"), so there it is searched again; not without a sign of new words,
+        // greedy also writes phrases nobody said
+        let writes = |t: &Token| t.id != EOU_TOKEN && map[(t.frame as usize).min(map.len() - 1)] * FR >= self.open0;
+        if self.again(last, tk.iter().any(writes)) {
+            once = self.now();
+            tk = self.m.asr.full(&x, self.lang, 1, true, self.ctx_graph.as_ref());
+        }
+        self.blank = !tk.iter().any(writes);
+        self.said &= self.blank;
+        let took = |end: Option<f64>| match (t0, end) {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
         };
+        let secs = took(self.now());
         if !self.skip_stream && x.len() >= SR as usize {
-            let rtf = secs / (x.len() as f64 / SR as f64);
+            // the device's speed: one pass, not the second search with it
+            let rtf = once.map_or(secs, |t| took(Some(t))) / (x.len() as f64 / SR as f64);
             if rtf > 0.45 {
                 self.skip_stream = true;
                 self.stoks.clear();
@@ -383,21 +412,15 @@ impl<'m> Session<'m> {
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
-        // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
-        // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
-        // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
-        // all says nothing about them (the model goes blank on some short sentences): they stay, if they came from
-        // enough speech
-        let wrote = !open.is_empty();
-        let near = |w: &W, l: &[W]| l.iter().any(|o| (o.te - w.te).abs() < 0.5 && norm(&o.w) == norm(&w.w));
-        if open.len() < prev.len() {
-            let t1 = open.first().map_or(f64::INFINITY, |w| w.t - 0.1);
-            let mut keep: Vec<W> = prev.iter().filter(|w| w.te < t1 && (near(w, &self.sure) || (open.is_empty() && self.heard >= HEARD))).cloned().collect();
-            keep.extend(open);
-            open = keep;
-        }
-        if wrote {
+        let open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
+        // of the earlier words before its first one (`keep_start`) those stay that two re-decodes in a row wrote: over the
+        // first moments of a sound the model often guesses words nobody said, and the next one, hearing more, writes others.
+        // One that writes nothing at all says nothing about them (the model goes blank on some short sentences): they stay,
+        // if they came from enough speech
+        let near = |w: &W, l: &[W]| l.iter().any(|o| (o.te - w.te).abs() < RETIMED && norm(&o.w) == norm(&w.w));
+        let blank = open.is_empty();
+        let open = keep_start(prev.clone(), open, |w| near(w, &self.sure) || (blank && self.heard >= HEARD));
+        if !blank {
             self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
         }
         self.sure = open.iter().filter(|w| near(w, &prev)).cloned().collect();
@@ -470,15 +493,14 @@ impl<'m> Session<'m> {
     /// stream; a dot is added if the model wrote none.
     fn end_sentence(&mut self) {
         let p0 = self.pos - self.quiet * FR; // where the pause began
-        if self.full_dirty || self.full_at < self.pos - FR {
+        if self.full_dirty || self.full_at < self.pos - FR || (self.blank && self.unwritten()) {
             self.redecode(true);
         }
-        let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let lim = p0 as f64 / SR as f64 + 0.5;
-        let extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
+        let extra: Vec<W> = self.stream_tail(false).into_iter().filter(|w| w.t < lim).collect();
         self.open.extend(extra);
         self.spoke = false;
+        self.said = false;
         self.unfinished = false;
         self.turn0 = self.pos;
         let Some(last) = self.open.last_mut() else {
@@ -602,6 +624,7 @@ impl<'m> Session<'m> {
         self.vf.push(voiced);
         if voiced {
             self.full_dirty = true;
+            self.said = true;
         }
         if self.stoks.len() > self.ntok {
             self.full_dirty = true; // the stream heard something even if the VAD did not say so
@@ -619,6 +642,58 @@ impl<'m> Session<'m> {
         }
         self.display();
     }
+}
+
+/// The stream's words `tw` without its copies at their start of the `last` words before them (normalized, the last one
+/// ending at `te`): stream words within 0.8 s that repeat those or are a piece of one ("дума" after "думаешь?") go.
+/// `longer`: so do words one of those is a piece of. For the text on screen only: it may be another word ("so",
+/// "something"), and what a sentence's end leaves out is lost.
+fn without_copies(mut tw: Vec<W>, last: &[String], te: f64, longer: bool) -> Vec<W> {
+    let (mut k, mut j) = (0, 0);
+    while k < tw.len() && tw[k].t < te + 0.8 {
+        let nt = norm(&tw[k].w);
+        let Some(i) = last[j.min(last.len())..].iter().position(|w| {
+            *w == nt || (!w.is_empty() && nt.chars().count() >= 2 && (w.starts_with(&nt) || (longer && nt.starts_with(w.as_str()))))
+        }) else {
+            break;
+        };
+        j += i + 1;
+        k += 1;
+    }
+    tw.drain(..k);
+    tw
+}
+
+/// The open words after a re-decode that wrote `open`, `prev` before it. The earlier words before its first one
+/// stay if it wrote fewer words than the last one, or if two or more of them would go: that is a phrase it left out, which
+/// the words said since the last one can outnumber. One alone is mostly the first word timed later, or corrected. Where the new words begin among the earlier ones: at the same word if it is there (the same words
+/// timed later are not a phrase left out, and no word between goes), else by time.
+fn keep_start(mut prev: Vec<W>, open: Vec<W>, stays: impl Fn(&W) -> bool) -> Vec<W> {
+    let Some(first) = open.first().map(|w| w.t) else {
+        prev.retain(stays);
+        return prev;
+    };
+    // the place in `prev` of the new word k, as it was timed then
+    let place = |k: usize| {
+        let (w, off) = (norm(&open[k].w), |p: &W| (p.t - open[k].t).abs());
+        let same = prev.iter().enumerate().filter(|(_, p)| !w.is_empty() && off(p) < RETIMED && norm(&p.w) == w);
+        same.min_by(|a, b| off(a.1).total_cmp(&off(b.1))).map(|(i, _)| i)
+    };
+    let before = prev.iter().take_while(|w| w.te < first - 0.1).count();
+    let n = match (0..open.len().min(3)).find_map(|k| Some((k, place(k)?))) {
+        Some((0, i)) => i,
+        // the first k words changed: as many earlier ones, if near enough, are those
+        Some((k, i)) => before.min(i.saturating_sub(k).max(prev.iter().take_while(|w| w.t < first - RETIMED).count())),
+        None => before,
+    };
+    let n = prev[..n].iter().take_while(|w| w.t < first).count();
+    if open.len() >= prev.len() && n < 2 {
+        return open;
+    }
+    prev.truncate(n);
+    prev.retain(stays);
+    prev.extend(open);
+    prev
 }
 
 /// What a full pass sees of frames starting at frame `a`: silence before the first speech cut to 1 s, pauses over
@@ -688,6 +763,151 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    /// A re-decode that leaves out the start of the open sentence does not take a phrase away, however many new words it
+    /// wrote after it (measured on a noisy Ukrainian dictation); one word less is a correction.
+    #[test]
+    fn a_redecode_keeps_the_phrase_it_left_out() {
+        let ws = |t: &[(&str, f64)]| -> Vec<W> { t.iter().map(|&(w, t)| W { w: w.into(), t, te: t + 0.2, ..W::default() }).collect() };
+        let text = |v: Vec<W>| v.iter().map(|w| w.w.clone()).collect::<Vec<_>>().join(" ");
+        let prev = [("Бо,", 26.7), ("будь", 27.2), ("ласка,", 27.4), ("сьогодні", 28.2)];
+        let second = [("а", 28.8), ("я", 29.0), ("ввечері", 29.1), ("перекажу", 29.9), ("тобі", 30.4)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&second), |_| true)), "Бо, будь ласка, сьогодні а я ввечері перекажу тобі");
+        // fewer words than before: any word before the first one stays
+        assert_eq!(text(keep_start(ws(&prev[..3]), ws(&prev[1..2]), |_| true)), "Бо, будь");
+        assert_eq!(text(keep_start(ws(&prev), Vec::new(), |_| true)), "Бо, будь ласка, сьогодні");
+        // of the words left out, those that only one re-decode wrote go (`redecode`: `sure`)
+        assert_eq!(text(keep_start(ws(&prev), ws(&second), |w| w.w != "Бо,")), "будь ласка, сьогодні а я ввечері перекажу тобі");
+        assert_eq!(text(keep_start(ws(&prev), Vec::new(), |_| false)), "");
+        // the same first word, timed later: not twice
+        assert_eq!(text(keep_start(ws(&[("This", 16.4), ("is", 17.0)]), ws(&[("This", 16.8), ("is", 17.0), ("a", 17.2)]), |_| true)), "This is a");
+    }
+
+    /// The same words timed anew are not doubled, however far they moved, and no word between the kept ones and the new
+    /// first one goes.
+    #[test]
+    fn a_redecode_meets_the_kept_words_at_its_first_word() {
+        // words of one token (t = te), as short ones come
+        let ws = |t: &[(&str, f64, f64)]| -> Vec<W> { t.iter().map(|&(w, t, te)| W { w: w.into(), t, te, ..W::default() }).collect() };
+        let text = |v: Vec<W>| v.iter().map(|w| w.w.clone()).collect::<Vec<_>>().join(" ");
+        // the first word 0.16 s later, and one word fewer (the last two became one)
+        let prev = [("Я", 8.84, 8.84), ("не", 9.16, 9.16), ("проти", 9.48, 9.6), ("вился", 9.7, 10.4)];
+        let open = [("Я", 9.0, 9.0), ("не", 9.16, 9.16), ("противился", 9.48, 10.4)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "Я не противился");
+        // two short first words, both later
+        let prev = [("Do", 1.0, 1.0), ("I", 1.12, 1.12), ("have", 1.44, 1.44)];
+        let open = [("Do", 1.24, 1.24), ("I", 1.36, 1.36), ("have", 1.48, 1.48), ("to?", 1.6, 1.7)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "Do I have to?");
+        // the same with the words after them corrected, as many as before (measured: uk, cut-off speech)
+        let prev = [("Я", 14.12, 14.12), ("не", 14.12, 14.12), ("знаю.", 14.12, 14.12)];
+        let open = [("Я", 14.24, 14.24), ("не", 14.48, 14.48), ("придумав.", 14.48, 14.6)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "Я не придумав.");
+        // the first word corrected, the next ones the same but later
+        let prev = [("Do", 1.0, 1.0), ("I", 1.12, 1.12), ("have", 1.44, 1.44)];
+        let open = [("Due", 1.24, 1.24), ("I", 1.36, 1.36), ("have", 1.48, 1.48), ("to?", 1.6, 1.7)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "Due I have to?");
+        // a phrase well before a corrected word stays whole (measured: uk, noisy)
+        let prev = [("Робиш", 0.24, 0.64), ("це", 0.8, 0.8), ("сам,", 1.12, 1.28), ("умина", 1.44, 1.84), ("для", 4.96, 4.96), ("доставка.", 5.04, 5.04)];
+        let open = [("Доступ", 4.56, 4.8), ("для", 5.04, 5.04), ("доставки", 5.2, 5.4), ("міжнародний.", 5.68, 5.9)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "Робиш це сам, умина Доступ для доставки міжнародний.");
+        // the kept phrase's last word ends within 0.1 s of the first new one (measured: uk, noisy)
+        let prev = [("І", 0.8, 0.8), ("зверніть", 0.96, 1.24), ("увагу:", 1.4, 1.88), ("з", 2.04, 2.04), ("великоросами", 2.2, 2.68)];
+        let open = [("З", 1.92, 1.92), ("великоросами", 2.08, 2.68), ("всі", 2.96, 2.96), ("ці", 3.12, 3.12), ("сили", 3.28, 3.44)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&open), |_| true)), "І зверніть увагу: З великоросами всі ці сили");
+        // a word said twice stays twice: the new first one is the second of them
+        let prev = [("Так,", 1.0, 1.1), ("так,", 1.4, 1.5), ("і", 1.8, 1.8)];
+        assert_eq!(text(keep_start(ws(&prev), ws(&prev[1..]), |_| true)), "Так, так, і");
+    }
+
+    /// The stream's later copy of the last words is not shown, nor added at a sentence's end ("the whole way. way."
+    /// before); a new word stays.
+    #[test]
+    fn the_stream_does_not_repeat_the_last_words() {
+        let ws = |t: &[(&str, f64)]| -> Vec<W> { t.iter().map(|&(w, t)| W { w: w.into(), t, te: t, ..W::default() }).collect() };
+        let last = ["the", "whole", "way"].map(String::from);
+        let left = |t: &[(&str, f64)]| without_copies(ws(t), &last, 21.44, false).iter().map(|w| w.w.clone()).collect::<Vec<_>>().join(" ");
+        assert_eq!(left(&[("way", 21.76)]), "");
+        assert_eq!(left(&[("whole", 21.52), ("way", 21.76), ("home", 22.0)]), "home");
+        assert_eq!(left(&[("home", 21.76), ("way", 22.0)]), "home way");
+        assert_eq!(left(&[("way", 22.4)]), "way"); // too late to be the copy
+        assert_eq!(left(&[]), "");
+        assert_eq!(left(&[("wa", 21.76)]), ""); // a piece of the last word
+        // a longer word: kept in the text, hidden on screen until the next re-decode
+        assert_eq!(left(&[("wayside", 21.76)]), "wayside");
+        assert!(without_copies(ws(&[("wayside", 21.76)]), &last, 21.44, true).is_empty());
+    }
+
+    /// A sentence's end adds the stream's words the re-decode did not write, not its copy of the last ones.
+    #[test]
+    fn a_sentence_end_does_not_double_the_last_word() {
+        let Some(m) = models() else { return };
+        let mut s = ticking(&m, false);
+        let id = |p: &str| m.asr.pieces.iter().position(|x| x == p).expect("a piece") as u32;
+        s.push(&vec![0.0; 2 * SR as usize]);
+        s.open = vec![W { w: "I".into(), t: 1.0, te: 1.0, tw: 1.0, ts: vec![(0, 1.0)], ..W::default() }];
+        s.stoks = vec![Token { id: id("▁I"), frame: 32, logp: 0.0 }];
+        (s.quiet, s.full_at, s.full_dirty, s.ev) = (12, s.pos, false, Vec::new());
+        s.end_sentence();
+        let text: Vec<String> = s.ev.iter().filter_map(|e| if let Event::Commit(w) = e { Some(w.iter().map(|w| w.text.clone())) } else { None }).flatten().collect();
+        assert_eq!(text, ["I."]);
+    }
+
+    /// A last pass that wrote nothing is searched again, greedily, if there is a sign of words the open text does not
+    /// have; so is a sentence whose last pass is one like that made in its pause.
+    #[test]
+    fn a_blank_last_pass_is_searched_again() {
+        let Some(m) = models() else { return };
+        let id = |p: &str| m.asr.pieces.iter().position(|x| x == p).expect("a piece") as u32;
+        let word = |t: f64| W { w: "I".into(), t, te: t, tw: t, ts: vec![(0, t)], ..W::default() };
+        let mut s = ticking(&m, false);
+        s.push(&vec![0.0; 2 * SR as usize]);
+        assert!(!s.again(true, false), "nothing was said");
+        s.stoks = vec![Token { id: id("▁I"), frame: 25, logp: 0.0 }];
+        assert!(s.again(true, false), "the stream wrote a word");
+        assert!(!s.again(false, false), "the next pass may write it");
+        assert!(!s.again(true, true), "the pass wrote words");
+        s.open = vec![word(1.0)];
+        assert!(!s.again(true, false), "the word is there");
+        // without the stream: speech since the last pass that wrote words
+        (s.skip_stream, s.stoks) = (true, Vec::new());
+        assert!(!s.again(true, false));
+        s.said = true;
+        assert!(s.again(true, false));
+        s.opt.beam = 1;
+        assert!(!s.again(true, false), "it was greedy already");
+        // the audio ends and both searches wrote nothing (silence): the stream's word stays
+        let mut s = ticking(&m, false);
+        s.push(&vec![0.0; 2 * SR as usize]);
+        s.stoks = vec![Token { id: id("▁I"), frame: 25, logp: 0.0 }];
+        let text: Vec<String> = s.finish().iter().filter_map(|e| if let Event::Commit(w) = e { Some(w.iter().map(|w| w.text.clone())) } else { None }).flatten().collect();
+        assert_eq!(text.len(), 1, "{text:?}");
+        // a blank pass in the pause does not stand for the sentence's last one: both searches (10 ms of the clock each)
+        for (blank, passes) in [(true, 2.0), (false, 0.0)] {
+            let mut s = ticking(&m, false);
+            s.push(&vec![0.0; 2 * SR as usize]);
+            s.stoks = vec![Token { id: id("▁I"), frame: 25, logp: 0.0 }];
+            (s.quiet, s.full_at, s.full_dirty, s.blank, s.gap) = (12, s.pos, false, blank, 0.0);
+            s.end_sentence();
+            assert_eq!((s.gap / (2.0 * 0.01 * SR as f64)).round(), passes, "blank: {blank}");
+        }
+    }
+
+    /// A session over `m` with a clock that moves 10 ms at each look: every pass "takes" 10 ms.
+    fn ticking<'m>(m: &'m Models, low_cpu: bool) -> Session<'m> {
+        let n = core::cell::Cell::new(0);
+        let clock = move || {
+            n.set(n.get() + 1);
+            n.get() as f64 * 0.01
+        };
+        Session::new(m, "en", Options { clock: Some(alloc::boxed::Box::new(clock)), low_cpu, ..Options::default() }).unwrap()
+    }
+
+    /// The models of `TINYASR_TEST_ASR` (a .tzf) and `TINYASR_TEST_VAD`; None without them.
+    fn models() -> Option<Models> {
+        let read = |k: &str| std::env::var_os(k).map(|p| std::fs::read(p).unwrap());
+        let (asr, vad) = (read("TINYASR_TEST_ASR")?, read("TINYASR_TEST_VAD")?);
+        Some(Models::load(crate::Files { asr: &asr, vad: &vad }).unwrap())
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
