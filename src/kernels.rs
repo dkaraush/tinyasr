@@ -7,6 +7,9 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
 
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+mod sme;
+
 // Micro-kernel tile: MR rows x NR columns of accumulators. aarch64 has 32 vector registers
 // (4x16 = 16 accumulators); wasm SIMD / x86-64 SSE have 16 (2x16 = 8).
 const NR: usize = 16; // output columns per panel
@@ -22,6 +25,17 @@ const MB: usize = 64; // rows per cache block
 /// Rows up to which x86-64 multiplies integer weights widened in registers (more: widened once per cache block).
 #[cfg(target_arch = "x86_64")]
 const SMALL: usize = 16;
+
+/// `set_matrix_unit` (`set`) and `matrix_unit`: the state after.
+pub fn matrix_unit(set: Option<bool>) -> i32 {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    return sme::state(set);
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    {
+        let _ = set;
+        0
+    }
+}
 
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
 /// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
@@ -1989,6 +2003,14 @@ impl Quant {
         let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
         let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let mut out = crate::pool::any(m * n); // every value is written
+        // Arm's matrix unit (`sme`): the whole product on this thread, the same bits
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if sme::gemm(self, a, m, bias, wide, &mut out) {
+            if !zero.is_empty() {
+                crate::pool::give(zero);
+            }
+            return out;
+        }
         let work = m * n * k;
         let mb = crate::par::block_rows(m, 32);
         let threads = crate::par::threads();
@@ -5667,6 +5689,62 @@ mod tests {
                 assert!((a - want).abs() <= 4e-7 * (1.0 + want.abs()), "{v}: {a} vs {want}");
             }
         }
+    }
+
+    /// The matrix unit's products are the `sdot` kernel's to the bit (CPUs with SME2; elsewhere nothing to compare).
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple", feature = "std"))]
+    #[test]
+    fn sme_same_bits() {
+        if !sme::supported() || path() != Path::Dot {
+            eprintln!("sme_same_bits: no usable matrix unit, nothing compared");
+            return;
+        }
+        let mut seed = 21;
+        let mut shapes = vec![(1, 2048, 512, 512, false), (2, 2080, 512, 512, false), (8, 2080, 512, 512, false), (57, 384, 128, 128, false), (57, 128, 384, 384, false), (64, 768, 384, 64, true), (64, 1280, 384, 64, true), (244, 192, 2432, 2432, false), (893, 128, 288, 288, false)];
+        // every remainder of rows (16-row blocks, 32-row passes), columns (panels of 8, blocks of 16 and 32) and groups
+        for m in [1, 2, 3, 5, 15, 16, 17, 31, 32, 33, 47, 48, 49, 65] {
+            for n in [1, 7, 8, 9, 16, 17, 24, 31, 32, 33, 40, 41, 56, 64, 65] {
+                shapes.push((m, n, 64, 64, (m + n) % 2 == 0));
+            }
+        }
+        for (i, g) in [16, 32, 48, 64, 96, 128].into_iter().enumerate() {
+            shapes.push((19, 43, 3 * g, g, false));
+            if g % 32 == 0 {
+                shapes.push((19 + i, 43, 2 * g, g, true));
+            }
+        }
+        // few rows (their own kernel): several groups per row
+        for m in 1..=5 {
+            for (k, g, int4) in [(64, 32, false), (192, 96, false), (384, 128, false), (384, 64, true), (512, 128, true), (512, 512, false)] {
+                shapes.push((m, 3 + 13 * m, k, g, int4));
+            }
+        }
+        let mut done = 0;
+        for &(m, n, k, g, int4) in &shapes {
+            let codes: Vec<i8> = (0..n * k).map(|_| if int4 { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 } else { (rnd(&mut seed) * 128.0).floor().clamp(-128.0, 127.0) as i8 }).collect();
+            let scales: Vec<f32> = (0..n * k / g).map(|_| 0.001 + rnd(&mut seed).abs() * 0.05).collect();
+            let q = Quant::with_layout(n, k, g, int4, Lay::Dot4, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+            let mut a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            a[..g].fill(0.0); // a group of zeros
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            for bias in [Some(&bias[..]), None] {
+                for wide in [false, true] {
+                    let run = || if wide { q.gemm_wide(&a, m, bias) } else { q.gemm(&a, m, bias) };
+                    // (every size goes to the unit, then none does)
+                    sme::TEST_MIN.set(Some(usize::MAX));
+                    let want = run();
+                    sme::TEST_MIN.set(Some(0));
+                    let before = sme::products();
+                    let got = run();
+                    done += sme::products() - before;
+                    for i in 0..m * n {
+                        assert!(want[i].to_bits() == got[i].to_bits(), "m{m} n{n} k{k} g{g} int4 {int4} wide {wide} [{},{}]: {} vs {}", i / n, i % n, got[i], want[i]);
+                    }
+                }
+            }
+        }
+        sme::TEST_MIN.set(None);
+        assert_eq!(done, 4 * shapes.len(), "products on the matrix unit");
     }
 
     /// Any number of threads gives the same bits (row blocks, column groups, the few-rows paths).
