@@ -4233,10 +4233,10 @@ impl Panels for QuantF {
 }
 
 /// Dynamic INT8 attention Q * K^T (rows x dh) * (tk x dh)^T -> (rows x tk) on integer paths (aarch64 dotprod/i8mm),
-/// falling back to f32 `Packed` GEMM elsewhere.
+/// falling back to f32 `Packed` GEMM elsewhere and with `accelerate` (fewer instructions than the int8 kernels).
 pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_stride: usize, col0: usize) -> Vec<f32> {
     let p = path();
-    let use_int8 = matches!(p, Path::Dot | Path::Mmla)
+    let use_int8 = !ACCELERATE && matches!(p, Path::Dot | Path::Mmla)
         || (cfg!(all(target_arch = "wasm32", target_feature = "simd128", not(target_feature = "relaxed-simd"))) && p == Path::Wasm);
     if use_int8 && dh >= 16 && dh % 16 == 0 && rows >= 128 && tk >= 128 {
         let group = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 };
@@ -4289,10 +4289,10 @@ pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_s
 }
 
 /// Dynamic INT8 attention W * V (rows x tk) * (tk x dh) -> (rows x dh) on integer paths (aarch64 dotprod/i8mm),
-/// falling back to f32 `Packed` GEMM elsewhere.
+/// falling back to f32 `Packed` GEMM elsewhere and with `accelerate`.
 pub fn gemm_attn_wv(att: &[f32], rows: usize, tk: usize, v: &[f32], dh: usize, v_stride: usize, col0: usize) -> Vec<f32> {
     let p = path();
-    let use_int8 = matches!(p, Path::Dot | Path::Mmla)
+    let use_int8 = !ACCELERATE && matches!(p, Path::Dot | Path::Mmla)
         || (cfg!(all(target_arch = "wasm32", target_feature = "simd128", not(target_feature = "relaxed-simd"))) && p == Path::Wasm);
     if use_int8 && rows >= 128 && tk >= 128 {
         const G: usize = 64;
