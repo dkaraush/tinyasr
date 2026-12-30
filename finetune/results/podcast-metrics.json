@@ -1,0 +1,214 @@
+{
+  "model": {
+    "base_sha256": "35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8",
+    "tuned_sha256": "abba254863fbc8ee0bd6369acd532a73c24cc26f15200d436d7c24115ed5e144",
+    "bytes": 34619127,
+    "changed": 925825
+  },
+  "epochs": 6,
+  "clips": 502,
+  "seconds": 5218.027625,
+  "podcast_clips": 35,
+  "phone_clips": 101,
+  "weights_only": {
+    "mixed": {
+      "clips": 60,
+      "words": 959,
+      "errors_before": 288,
+      "errors_after": 211,
+      "wer_before": 0.30031282586027114,
+      "wer_after": 0.22002085505735142,
+      "target": 0.07507820646506778,
+      "ratio": 1.3649289099526067,
+      "reduction": 0.26736111111111116,
+      "reduction_pp_interval": [
+        5.688599533095133,
+        10.537929812123359
+      ],
+      "cer_before": 0.3406566279930881,
+      "cer_after": 0.1824240928165885,
+      "latin_wer_before": 0.9788135593220338,
+      "latin_wer_after": 0.6398305084745762
+    },
+    "all": {
+      "clips": 273,
+      "words": 5676,
+      "errors_before": 768,
+      "errors_after": 695,
+      "wer_before": 0.13530655391120508,
+      "wer_after": 0.12244538407329104,
+      "target": 0.03382663847780127,
+      "ratio": 1.1050359712230216,
+      "reduction": 0.09505208333333337,
+      "reduction_pp_interval": [
+        0.017530519075330108,
+        2.791263944496804
+      ],
+      "cer_before": 0.0937585707009364,
+      "cer_after": 0.06523527798456294,
+      "latin_wer_before": 0.176686706746827,
+      "latin_wer_after": 0.14362057448229792
+    },
+    "en": {
+      "clips": 133,
+      "words": 2787,
+      "errors_before": 302,
+      "errors_after": 277,
+      "wer_before": 0.10836024398995335,
+      "wer_after": 0.09939002511661285,
+      "target": 0.027090060997488338,
+      "ratio": 1.0902527075812274,
+      "reduction": 0.08278145695364236,
+      "reduction_pp_interval": [
+        -1.1636787393233132,
+        3.8340614061681766
+      ],
+      "cer_before": 0.06212277344325041,
+      "cer_after": 0.051229206536140146,
+      "latin_wer_before": 0.10675381263616558,
+      "latin_wer_after": 0.09912854030501089
+    },
+    "fa": {
+      "clips": 80,
+      "words": 1930,
+      "errors_before": 178,
+      "errors_after": 207,
+      "wer_before": 0.0922279792746114,
+      "wer_after": 0.10725388601036269,
+      "target": 0.02305699481865285,
+      "ratio": 0.8599033816425121,
+      "reduction": -0.1629213483146068,
+      "reduction_pp_interval": [
+        -2.3752945618619004,
+        -0.6269592476489029
+      ],
+      "cer_before": 0.021430382957139234,
+      "cer_after": 0.02916560994166878,
+      "latin_wer_before": 1.0,
+      "latin_wer_after": 1.5
+    }
+  },
+  "routed_phone": {
+    "read": {
+      "clips": 30,
+      "words": 1451,
+      "errors_before": 99,
+      "errors_after": 114,
+      "wer_before": 0.06822880771881461,
+      "wer_after": 0.07856650585802895,
+      "target": 0.017057201929703652,
+      "ratio": 0.868421052631579,
+      "reduction": -0.1515151515151516,
+      "reduction_pp_interval": [
+        -2.3161097801794077,
+        0.27511263693582055
+      ],
+      "cer_before": 0.03773244267918397,
+      "cer_after": 0.04784257086116628,
+      "latin_wer_before": 1.0,
+      "latin_wer_after": 1.2
+    },
+    "all": {
+      "clips": 70,
+      "words": 8300,
+      "errors_before": 1876,
+      "errors_after": 1841,
+      "wer_before": 0.22602409638554216,
+      "wer_after": 0.22180722891566265,
+      "target": 0.05650602409638554,
+      "ratio": 1.0190114068441065,
+      "reduction": 0.018656716417910446,
+      "reduction_pp_interval": [
+        -0.5890336768972595,
+        1.3448994716936626
+      ],
+      "cer_before": 0.056796593514575826,
+      "cer_after": 0.05981002292826728,
+      "latin_wer_before": 1.25,
+      "latin_wer_after": 3.0
+    },
+    "free": {
+      "clips": 40,
+      "words": 6849,
+      "errors_before": 1777,
+      "errors_after": 1727,
+      "wer_before": 0.25945393488100454,
+      "wer_after": 0.252153599065557,
+      "target": 0.06486348372025114,
+      "ratio": 1.0289519397799654,
+      "reduction": 0.028137310073157007,
+      "reduction_pp_interval": [
+        -0.4910134020731161,
+        1.7711113368399483
+      ],
+      "cer_before": 0.06102196790844704,
+      "cer_after": 0.06246248649513825,
+      "latin_wer_before": null,
+      "latin_wer_after": null
+    }
+  },
+  "extended_routed_phone": {
+    "read": {
+      "clips": 30,
+      "words": 1451,
+      "errors_before": 99,
+      "errors_after": 102,
+      "wer_before": 0.06822880771881461,
+      "wer_after": 0.07029634734665748,
+      "target": 0.017057201929703652,
+      "ratio": 0.9705882352941176,
+      "reduction": -0.030303030303030276,
+      "reduction_pp_interval": [
+        -1.3041166818819927,
+        0.8715796777749066
+      ],
+      "cer_before": 0.03773244267918397,
+      "cer_after": 0.04657880483841849,
+      "latin_wer_before": 1.0,
+      "latin_wer_after": 1.25
+    },
+    "all": {
+      "clips": 70,
+      "words": 8300,
+      "errors_before": 1876,
+      "errors_after": 1841,
+      "wer_before": 0.22602409638554216,
+      "wer_after": 0.22180722891566265,
+      "target": 0.05650602409638554,
+      "ratio": 1.0190114068441065,
+      "reduction": 0.018656716417910446,
+      "reduction_pp_interval": [
+        -0.3654165371703059,
+        1.1693586229541792
+      ],
+      "cer_before": 0.056796593514575826,
+      "cer_after": 0.05944972158532591,
+      "latin_wer_before": 1.25,
+      "latin_wer_after": 2.6
+    },
+    "free": {
+      "clips": 40,
+      "words": 6849,
+      "errors_before": 1777,
+      "errors_after": 1739,
+      "wer_before": 0.25945393488100454,
+      "wer_after": 0.2539056796612644,
+      "target": 0.06486348372025114,
+      "ratio": 1.0218516388729155,
+      "reduction": 0.021384355655599374,
+      "reduction_pp_interval": [
+        -0.4232344264553153,
+        1.391691177345601
+      ],
+      "cer_before": 0.06102196790844704,
+      "cer_after": 0.06230242887439478,
+      "latin_wer_before": null,
+      "latin_wer_after": null
+    }
+  },
+  "affix_spacing_wer": {
+    "base-phone": 0.1746422526542545,
+    "routed-phone": 0.16741037082628096,
+    "speech-phone": 0.1698722880443145
+  }
+}

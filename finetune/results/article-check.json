@@ -1,0 +1,53 @@
+{
+  "episode": "413833719",
+  "total_segments": 54,
+  "selected_segments": [
+    9,
+    51
+  ],
+  "article_word_span": [
+    59,
+    1030
+  ],
+  "total_article_words": 1169,
+  "reference": "article text with automatic outer alignment",
+  "base": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 259,
+    "chars": 4163,
+    "cer_errors": 288,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.266735324407827,
+    "cer": 0.06918087917367283,
+    "latin_wer": null
+  },
+  "podcast": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 270,
+    "chars": 4163,
+    "cer_errors": 307,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.2780638516992791,
+    "cer": 0.07374489550804708,
+    "latin_wer": null
+  },
+  "mixed": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 273,
+    "chars": 4163,
+    "cer_errors": 314,
+    "latin_words": 0,
+    "latin_errors": 4,
+    "wer": 0.2811534500514933,
+    "cer": 0.07542637521018496,
+    "latin_wer": null
+  }
+}

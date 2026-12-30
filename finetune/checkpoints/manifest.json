@@ -1,0 +1,12 @@
+{
+  "base": "35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8",
+  "outputs": {
+    "en-fa-conversation.tzf": "39aaab3eb2ea33d688fffe01892302d0c75ac70c04eb172a0dfea36c573e7ffe",
+    "en-fa-mwer.tzf": "c6cd260428d682287e42d62ef90ca01493dc70d74b5ae210ea17ee03c67f1daa",
+    "en-fa-tuned.tzf": "06834725140662f9488c5f96ecffc8b1eb3386797fbb9b986ccb2ad3a1c97a46",
+    "en-fa-refined.tzf": "2bfcd88d3678a9e4c00d27ca08d1c8e5eb3823a2a2a6ed5fec1a4df0f6add412",
+    "en-fa-podcast.tzf": "abba254863fbc8ee0bd6369acd532a73c24cc26f15200d436d7c24115ed5e144",
+    "spacing.tsv": "dada0b2f2f11b5e3661c6646dd72b84f8ccd25e6889230b00dd5907d9dc4b811",
+    "lexical.json": "8b7bd2882597232393d1b873bb6da12f1fcef90974b779685f683a54618d3b03"
+  }
+}
