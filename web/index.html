@@ -349,10 +349,21 @@ const MODELS = [
   // Bengali (TZF7, tinyasr 9: Zapformer c6 NO LSTM, dedicated 3.3k h SraVaani+OmiKhan+Gemma4 + native English CS)
   { file: "bn.tzf", name: "Bengali", langs: ["bn"], mb: 34.2 },
 ];
-// fetches name.gz, or name itself when there's no .gz
+// fetches name.gz, or name itself when there's no .gz. A .gz is downloaded once, then kept on the device (Cache Storage)
+// until its size on the server changes (not its ETag: on GitHub Pages every deploy changes the ETag of every file)
 async function fetchModelFile(name) {
-  const r = await fetch(name + ".gz");
-  if (r.ok) return r;
+  const url = name + ".gz", store = await self.caches?.open("tinyasr-models").catch(() => null);
+  const kept = await store?.match(url).catch(() => null);
+  if (kept) {
+    const now = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout?.(3000) }).catch(() => null);  // null: no network
+    const size = now?.ok && now.headers.get("content-length");
+    if (!size || size === kept.headers.get("content-length")) return Object.assign(kept, { kept: true });
+  }
+  const r = await fetch(url);
+  if (r.ok) {
+    store?.put(url, r.clone()).catch(() => {});  // kept only once complete; no space: downloaded again next time
+    return r;
+  }
   const plain = await fetch(name);
   if (!plain.ok) throw new Error(`${name}: ${plain.status} ${plain.statusText}`);
   return plain;
@@ -508,9 +519,10 @@ function getModel(i) {
   let done; const p = new Promise(r => done = r); loading[M.file] = { p, done };
   (async () => {
     const dl = $("dl"); dl.hidden = false;
-    const show = (a, b) => dl.innerHTML = `Downloading the ${esc(M.name)} model… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
     try {
+      navigator.storage?.persist?.().catch(() => {});  // asks the browser not to clear the kept models when space is short
       const r = await fetchModelFile(BASE + M.file);
+      const show = (a, b) => dl.innerHTML = `${r.kept ? "Loading" : "Downloading"} the ${esc(M.name)} model… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
       const total = +r.headers.get("content-length") || M.mb * 1e6, rd = r.body.getReader(), parts = [];
       let got = 0; show(0, total);
       for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; show(got, total); }
@@ -561,7 +573,7 @@ function onWorker(ev) {
   const m = ev.data;
   if (m.type === "ready") {
     ready = true; ["mic", "model", "lang", "clear", "file"].forEach(id => $(id).disabled = false);
-    status(`Ready${m.threads > 1 ? ` (${m.threads} threads)` : ""}. The speech model downloads when you first use it (about 31 MB).`);
+    status(`Ready${m.threads > 1 ? ` (${m.threads} threads)` : ""}. The speech model downloads when you first use it (about 31 MB), then stays on this device.`);
   } else if (m.type === "loaded") {
     loaded[m.file] = true; $("dl").hidden = true; loading[m.file].done();
   } else if (m.type === "error") {
@@ -668,7 +680,7 @@ $("mic").onclick = async () => {
   const mi = auto() ? MODEL_OF[startLang] : +$("model").value;
   busy(true);
   try {
-    if (!loaded[MODELS[mi].file]) status("Downloading the model…");
+    if (!loaded[MODELS[mi].file]) status("Loading the model…");
     await getModel(mi);
     recAudio = [];
     newPara();  // a new recording, a new paragraph
@@ -749,7 +761,7 @@ async function finalCheck(rec) {
 }
 async function switchTo(rec, r, sure = true) {
   const mi = MODEL_OF[r.lang];
-  if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", downloading its model"}`);
+  if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", loading its model"}`);
   await getModel(mi);
   if ((recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
   rec.lang = r.lang; rec.file = MODELS[mi].file;
