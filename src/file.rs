@@ -270,7 +270,12 @@ impl Transcription<'_> {
         // silence added, no last words lost)
         let share = self.m.asr.has_head();
         loop {
-            let Some(first) = self.speech_from(self.open0) else {
+                    let first = match self.speech_from(self.open0) {
+            Some(first) => first,
+            // At finish, an audible tail the VAD never opened on (e.g. after an internal
+            // pause) is still decoded rather than dropped as silence.
+            None if self.audio_eof && self.audio_slice(self.open0, n).iter().any(|s| s.abs() > 0.02) => self.open0,
+            None => {
                 if !self.audio_eof && self.ctx == 0 {
                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
                     self.open0 = n;
@@ -278,7 +283,8 @@ impl Transcription<'_> {
                     self.drain_old();
                 }
                 return None;
-            };
+            }
+        };
             // the piece: up to 3 s of silence, at most CAP of audio from its first speech
             let cap_end = first + (CAP / FR) as usize;
             // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
