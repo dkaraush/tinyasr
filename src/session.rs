@@ -43,6 +43,8 @@ const SURE: f64 = 1.5;
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
+/// Silence before first speech: lead frames a decode is given.
+pub(crate) const LEAD: usize = 13;
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -649,12 +651,17 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
         }
         i = j;
     }
-    let mut x = Vec::with_capacity(keep.len() * FR as usize + TAIL);
+    let lead = keep.iter().position(|&k| voiced(k)).unwrap_or(keep.len());
+    let pad = if lead < keep.len() { LEAD.saturating_sub(lead) } else { 0 };
+    let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
+    x.resize(pad * FR as usize, 0.0);
     for &k in &keep {
         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
     }
     x.resize(x.len() + TAIL, 0.0);
-    (x, keep.into_iter().map(|k| a + k as i64).collect())
+    let start = a + keep.first().copied().unwrap_or(0) as i64 - pad as i64;
+    let map = (start..start + pad as i64).chain(keep.into_iter().map(|k| a + k as i64)).collect();
+    (x, map)
 }
 
 /// Index j of the longest gap between word j and j + 1.
@@ -691,6 +698,26 @@ mod tests {
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
+    #[test]
+    fn compress_lead_pad() {
+        let fr = vec![0.0; 24 * FR as usize];
+        let mut v = vec![false; 24];
+        v[2..].fill(true);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), (11 + 24) * FR as usize + TAIL);
+        assert_eq!(map.len(), 11 + 24);
+        assert_eq!(map[LEAD], 102);
+        let mut v = vec![false; 24];
+        v[20..].fill(true);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 24 * FR as usize + TAIL);
+        assert_eq!(map[0], 100);
+        let v = vec![false; 24];
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 24 * FR as usize + TAIL);
+        assert_eq!(map.len(), 24);
+    }
+
     #[test]
     fn closing_marks() {
         let (ru, km) = (LangInfo::new("ru"), LangInfo { full_stop: '។', ..LangInfo::new("km") });
