@@ -155,6 +155,65 @@ async function recording(chunks){
   return bytes;
 }
 
+// Keep the speaker and word spacing across TinyASR pieces. Times in the
+// transcript start after any leading silence skipped by language detection.
+function word_formatter(segments, lang, skipped=0){
+  const labels = lang=='he' ? 'אב' : 'AB';
+  const ids = new Map();
+  let current, first = 0, space = false, newline = '';
+  segments?.sort((a, b)=>a.start-b.start);
+  function speaker(start, end){
+    // Prefer the greatest overlap, or the nearest segment in a gap.
+    // When both people speak at once, keep the previous speaker on ties.
+    while (first+1<segments.length && segments[first].end<start &&
+      segments[first+1].end<start)
+    {
+      first++;
+    }
+    let best = -Infinity, id;
+    for (let i = first; i<segments.length; i++){
+      const s = segments[i];
+      const score = Math.min(end, s.end)-Math.max(start, s.start);
+      if (score>best || score==best && s.speaker==current){
+        best = score;
+        id = s.speaker;
+      }
+      if (s.start>end)
+        break;
+    }
+    if (id==undefined)
+      throw Error('No speaker found for the transcribed speech');
+    if (!ids.has(id))
+      ids.set(id, labels[ids.size]);
+    return id;
+  }
+  return words=>{
+    let piece = '';
+    for (const word of words){
+      if (segments){
+        if (word.text.startsWith('\n')){
+          newline = word.text;
+          continue;
+        }
+        const id = speaker(word.start+skipped, word.end+skipped);
+        if (current!=id || newline){
+          if (current!=undefined)
+            piece += newline || '\n';
+          piece += ids.get(id)+': ';
+          current = id;
+          newline = '';
+          space = false;
+        }
+      }
+      if (space && !word.join && !word.text.startsWith('\n'))
+        piece += ' ';
+      piece += word.text;
+      space = !word.text.endsWith('\n');
+    }
+    return piece;
+  };
+}
+
 // The same TinyLID, Silero VAD, TinyASR and paragraph models as the web app.
 function recognizer(diarizer){
   const wasm = fs.readFileSync(path.join(__dirname, 'web/tinyasr.wasm'));
@@ -361,7 +420,9 @@ async function main(args){
   }
 }
 
-if (isMainThread && process.stderr.isTTY)
+if (require.main!=module)
+  module.exports = {word_formatter};
+else if (isMainThread && process.stderr.isTTY)
   run_terminal();
 else {
   main(process.argv.slice(2)).catch(e=>{
