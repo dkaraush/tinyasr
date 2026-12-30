@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// tinyasr.js [--speakers[=N]] FILE [OUTPUT]       stdout if OUTPUT is omitted
-// tinyasr.js [--speakers[=N]] DIR/ [OUTPUT_DIR/]  append .txt to each audio filename
+// tinyasr.js [options] FILE [OUTPUT]       stdout if OUTPUT is omitted
+// tinyasr.js [options] DIR/ [OUTPUT_DIR/]  append .txt to each audio filename
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn, spawnSync} = require('node:child_process');
@@ -32,7 +32,7 @@ function stdout(text){
     process.stdout.write(text);
 }
 
-// Recognition runs synchronously in WebAssembly. Keep the terminal clock
+// Recognition runs synchronously in the worker. Keep the terminal clock
 // running even during a long call to the model.
 function run_terminal(){
   const worker = new Worker(__filename, {argv: process.argv.slice(2),
@@ -233,11 +233,8 @@ function word_formatter(segments, lang, skipped=0, terminal=false){
 }
 
 // The same TinyLID, Silero VAD, TinyASR and paragraph models as the web app.
-function recognizer(speakers){
+async function recognizer({speakers, engine, threads, beam}, workers){
   const diarizer = speakers && speaker_model(speakers);
-  const wasm = fs.readFileSync(path.join(__dirname, 'web/tinyasr.wasm'));
-  const x = new WebAssembly.Instance(new WebAssembly.Module(wasm),
-    {env: {now: ()=>performance.now()/1000}}).exports;
   const dir = path.join(__dirname, 'models');
   const models = new Map();
   for (let name of fs.readdirSync(dir)){
@@ -251,95 +248,67 @@ function recognizer(speakers){
   models.set('bn', 'bn.tzf.gz');
   models.set('fa', 'fa.tzf.gz');
 
-  function put(bytes){
-    const p = x.tinyasr_alloc(bytes.length);
-    new Uint8Array(x.memory.buffer, p, bytes.length).set(bytes);
-    return p;
-  }
-  function str(p){
-    const buf = Buffer.from(x.memory.buffer);
-    return buf.toString('utf8', p, buf.indexOf(0, p));
-  }
   function load(name){
     return gunzipSync(fs.readFileSync(path.join(dir, name)));
   }
-  const vad = load('silero_vad.onnx.gz'), vad_ptr = put(vad);
-  const para = load('tinypar.tpar.gz'), para_ptr = put(para);
-  const lid = load('tinylid.bin.gz'), lid_ptr = put(lid);
-  const detector = x.tinylid_load(lid_ptr, lid.length);
-  x.tinyasr_dealloc(lid_ptr, lid.length);
-  if (!detector || x.tinylid_set_vad(detector, vad_ptr, vad.length))
-    throw Error('Cannot load language detector');
-  const candidates = put(Buffer.from([...models.keys()].join(',')+'\0'));
-  const lang = x.tinyasr_alloc(32), err = x.tinyasr_alloc(512);
-  const capacity = 60*rate*4, pcm = x.tinyasr_alloc(capacity);
-  let model, loaded;
-
-  function start(samples){
-    const found = x.tinylid_detect(detector, pcm, samples, candidates, lang, 32, 0);
-    if (found<0)
-      throw Error('Language detection failed');
-    if (!found)
-      return 0;
-    const name = models.get(str(lang).split('-')[0]);
-    if (loaded!=name){
-      progress('Language '+str(lang)+'  Loading '+name);
-      if (model)
-        x.tinyasr_free(model);
-      loaded = model = undefined;
-      const bytes = load(name), a = put(bytes);
-      model = x.tinyasr_load(a, bytes.length, vad_ptr, vad.length, err, 512);
-      x.tinyasr_dealloc(a, bytes.length);
-      if (!model || !x.tinyasr_set_para(model, para_ptr, para.length, err, 512))
-        throw Error(str(err));
-      loaded = name;
-    }
-    const f = x.tinyasr_file_new(model, lang, 0, err, 512);
-    if (!f)
-      throw Error(str(err));
-    return f;
-  }
-
+  const vad = load('silero_vad.onnx.gz'), para = load('tinypar.tpar.gz');
+  const lid = load('tinylid.bin.gz');
+  const native = path.join(__dirname, 'target/release/tinyasr.node');
+  if (engine=='native' && !fs.existsSync(native))
+    throw Error('Run ./cli/build-native.sh first');
+  const api = engine=='native' ? require(native)(lid, vad, threads) :
+    await require('./cli/wasm').create(lid, vad, threads, engine=='relaxed', workers);
+  const candidates = Buffer.from([...models.keys()].join(',')+'\0');
+  const capacity = 60*rate*4, pcm = Buffer.alloc(capacity);
+  let loaded;
   return async function transcribe(file, write){
-    let f = 0, used = 0, total = 0, skipped = 0, duration, last;
+    let lang, used = 0, total = 0, skipped = 0, duration, last;
     let format_words;
     function report(){
-      const pos = skipped+x.tinyasr_file_position(f);
+      const pos = skipped+api.position();
       if (pos==last)
         return;
       last = pos;
-      let msg = 'Transcribing ('+str(lang)+')  '+time(pos);
+      let msg = 'Transcribing ('+lang+')  '+time(pos);
       if (duration)
         msg += ' / '+time(duration)+'  '+Math.min(99, Math.floor(100*pos/duration))+'%';
       progress(msg);
     }
     function drain(){
-      let ptr;
-      while (ptr = x.tinyasr_file_next(f)){
+      let json;
+      while (json = api.next()){
         report();
-        const piece = format_words(JSON.parse(str(ptr)));
+        const piece = format_words(JSON.parse(json));
         if (piece)
           write(piece);
       }
     }
     function push(){
       // Detect on the first minute containing speech. Skip leading silence.
-      if (!f){
+      if (!lang){
         progress('Detecting language at '+time(skipped)+
           (duration ? ' / '+time(duration) : ''));
-        f = start(used/4);
-        if (f){
-          format_words = word_formatter(segments, str(lang), skipped,
+        const detected = api.detect(pcm.subarray(0, used), candidates);
+        if (detected){
+          const name = models.get(detected.split('-')[0]);
+          if (loaded!=name){
+            progress('Language '+detected+'  Loading '+name);
+            loaded = undefined;
+            api.load(load(name), vad, para);
+            loaded = name;
+          }
+          api.start(detected, beam);
+          lang = detected;
+          format_words = word_formatter(segments, lang, skipped,
             write==stdout && workerData?.terminal);
           report();
         } else
           skipped += used/(4*rate);
       }
-      if (f){
-        // Feed five seconds at a time like the web app. Paragraph formatting
-        // can delay the words even after the audio position has advanced.
-        for (let i = 0; i<used/4; i+=5*rate){
-          x.tinyasr_file_push(f, pcm+i*4, Math.min(5*rate, used/4-i));
+      if (lang){
+        const step = 5*rate*4;
+        for (let i = 0; i<used; i+=step){
+          api.push(pcm.subarray(i, Math.min(i+step, used)));
           drain();
           report();
         }
@@ -367,7 +336,7 @@ function recognizer(speakers){
         total += bytes.length;
         while (bytes.length){
           const n = Math.min(bytes.length, capacity-used);
-          new Uint8Array(x.memory.buffer, pcm+used, n).set(bytes.subarray(0, n));
+          pcm.set(bytes.subarray(0, n), used);
           bytes = bytes.subarray(n);
           used += n;
           if (used==capacity)
@@ -378,26 +347,47 @@ function recognizer(speakers){
         throw Error('Missing or incomplete decoded audio');
       if (used)
         push();
-      if (f){
-        x.tinyasr_file_finish(f);
+      if (lang){
+        api.finish();
         drain();
       }
       write('\n');
     } finally {
-      if (f)
-        x.tinyasr_file_free(f);
+      if (lang)
+        api.close();
     }
   };
 }
 
+function options(args){
+  let speakers = 0, threads = 1, beam = 4, engine = 'wasm';
+  while (args[0]?.startsWith('--') && args[0]!='--help'){
+    const arg = args.shift();
+    if (arg=='--')
+      break;
+    const count = speaker_count(arg);
+    if (count)
+      speakers = count;
+    else if (/^--engine=(native|wasm|relaxed)$/.test(arg))
+      engine = arg.split('=')[1];
+    else if (/^--threads=\d+$/.test(arg) && +arg.slice(10)>=1 && +arg.slice(10)<=128)
+      threads = +arg.slice(10);
+    else if (/^--beam=[14]$/.test(arg))
+      beam = +arg.slice(7);
+    else
+      throw Error('Invalid option '+arg+' (see --help)');
+  }
+  return {speakers, engine, threads, beam};
+}
+
 async function main(args){
-  const speakers = speaker_count(args[0]);
-  if (speakers)
-    args = args.slice(1);
+  const config = options(args);
   const [input, output] = args;
   if (!input || args.length>2 || input=='--help' || input=='-h'){
-    console.error('Usage: tinyasr.js [--speakers[=N]] FILE [OUTPUT]\n'+
-      '       tinyasr.js [--speakers[=N]] DIR/ [OUTPUT_DIR/]\n'+
+    console.error('Usage: tinyasr.js [options] FILE [OUTPUT]\n'+
+      '       tinyasr.js [options] DIR/ [OUTPUT_DIR/]\n'+
+      'Options: --engine=wasm|relaxed|native --threads=N --beam=1|4\n'+
+      'Run cli/build-native.sh once for --engine=native.\n'+
       'Use --speakers for two people, --speakers=3 for three, etc.\n'+
       'Run setup-speakers.sh once before using --speakers.');
     process.exitCode = input=='--help' || input=='-h' ? 0 : 1;
@@ -415,8 +405,17 @@ async function main(args){
     .map(d=>path.join(input, d.name)) : [input];
   if (!files.length)
     return;
-  progress('Loading TinyASR');
-  const transcribe = recognizer(speakers);
+  const workers = [];
+  try {
+    progress('Loading TinyASR ('+config.engine+', '+config.threads+' threads, beam '+config.beam+')');
+    const transcribe = await recognizer(config, workers);
+    await process_files(transcribe, files, batch, input, output);
+  } finally {
+    await Promise.all(workers.map(w=>w.terminate()));
+  }
+}
+
+async function process_files(transcribe, files, batch, input, output){
   for (const [i, file] of files.entries()){
     try {
       progress('['+(i+1)+'/'+files.length+'] '+path.basename(file)+'  Decoding audio');
@@ -439,7 +438,7 @@ async function main(args){
 }
 
 if (require.main!=module)
-  module.exports = {speaker_count, word_formatter};
+  module.exports = {speaker_count, word_formatter, options};
 else if (isMainThread && process.stderr.isTTY)
   run_terminal();
 else {
