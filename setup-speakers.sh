@@ -1,5 +1,5 @@
 #!/bin/bash
-# One-time install for tinyasr.js --speakers 2. No recordings are needed.
+# One-time install for tinyasr.js --speakers. No recordings are needed.
 set -euo pipefail
 dir="$HOME/.cache/tinyasr"
 mkdir -p "$dir"

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// tinyasr.js [--speakers 2] FILE [OUTPUT]       stdout if OUTPUT is omitted
-// tinyasr.js [--speakers 2] DIR/ [OUTPUT_DIR/]  append .txt to each audio filename
+// tinyasr.js [--speakers[=N]] FILE [OUTPUT]       stdout if OUTPUT is omitted
+// tinyasr.js [--speakers[=N]] DIR/ [OUTPUT_DIR/]  append .txt to each audio filename
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn, spawnSync} = require('node:child_process');
-const {Worker, isMainThread, parentPort} = require('node:worker_threads');
+const {Worker, isMainThread, parentPort, workerData} = require('node:worker_threads');
 const {once} = require('node:events');
 const {homedir} = require('node:os');
 const {gunzipSync} = require('node:zlib');
@@ -35,7 +35,8 @@ function stdout(text){
 // Recognition runs synchronously in WebAssembly. Keep the terminal clock
 // running even during a long call to the model.
 function run_terminal(){
-  const worker = new Worker(__filename, {argv: process.argv.slice(2)});
+  const worker = new Worker(__filename, {argv: process.argv.slice(2),
+    workerData: {terminal: !!process.stdout.isTTY}});
   let line, started = Date.now();
   function draw(){
     if (line)
@@ -128,7 +129,18 @@ async function* decode(file){
   }
 }
 
-function speaker_model(){
+function speaker_count(arg){
+  if (arg=='--speakers')
+    return 2;
+  if (!arg?.startsWith('--speakers='))
+    return 0;
+  const value = arg.slice('--speakers='.length);
+  if (!/^\d+$/.test(value) || +value<2 || +value>2147483647)
+    throw Error('Use --speakers or --speakers=N with an integer N of at least 2');
+  return +value;
+}
+
+function speaker_model(count){
   const dir = path.join(homedir(), '.cache/tinyasr');
   const addon = path.join(dir, 'node_modules/sherpa-onnx-node');
   const segmentation = path.join(dir, 'segmentation.onnx');
@@ -139,7 +151,7 @@ function speaker_model(){
   return new OfflineSpeakerDiarization({
     segmentation: {pyannote: {model: segmentation, windowShiftRatio: 0.1}},
     embedding: {model: embedding},
-    clustering: {numClusters: 2, threshold: 0.5},
+    clustering: {numClusters: count, threshold: 0.5},
     minDurationOn: 0.2, minDurationOff: 0.5,
   });
 }
@@ -157,8 +169,8 @@ async function recording(chunks){
 
 // Keep the speaker and word spacing across TinyASR pieces. Times in the
 // transcript start after any leading silence skipped by language detection.
-function word_formatter(segments, lang, skipped=0){
-  const labels = lang=='he' ? 'אב' : 'AB';
+function word_formatter(segments, lang, skipped=0, terminal=false){
+  const labels = lang=='he' ? 'אבגדהוזחטיכלמנסעפצקרשת' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   const ids = new Map();
   let current, first = 0, space = false, newline = '';
   segments?.sort((a, b)=>a.start-b.start);
@@ -183,8 +195,12 @@ function word_formatter(segments, lang, skipped=0){
     }
     if (id==undefined)
       throw Error('No speaker found for the transcribed speech');
-    if (!ids.has(id))
-      ids.set(id, labels[ids.size]);
+    if (!ids.has(id)){
+      let label = '';
+      for (let n = ids.size; n>=0; n = Math.floor(n/labels.length)-1)
+        label = labels[n%labels.length]+label;
+      ids.set(id, label);
+    }
     return id;
   }
   return words=>{
@@ -196,8 +212,10 @@ function word_formatter(segments, lang, skipped=0){
           continue;
         }
         const id = speaker(word.start+skipped, word.end+skipped);
-        if (current!=id || newline){
-          if (current!=undefined)
+        // The terminal progress display puts each new piece on its own line.
+        const new_line = terminal && !piece;
+        if (current!=id || newline || new_line){
+          if (current!=undefined && !new_line)
             piece += newline || '\n';
           piece += ids.get(id)+': ';
           current = id;
@@ -215,7 +233,8 @@ function word_formatter(segments, lang, skipped=0){
 }
 
 // The same TinyLID, Silero VAD, TinyASR and paragraph models as the web app.
-function recognizer(diarizer){
+function recognizer(speakers){
+  const diarizer = speakers && speaker_model(speakers);
   const wasm = fs.readFileSync(path.join(__dirname, 'web/tinyasr.wasm'));
   const x = new WebAssembly.Instance(new WebAssembly.Module(wasm),
     {env: {now: ()=>performance.now()/1000}}).exports;
@@ -310,7 +329,8 @@ function recognizer(diarizer){
           (duration ? ' / '+time(duration) : ''));
         f = start(used/4);
         if (f){
-          format_words = word_formatter(segments, str(lang), skipped);
+          format_words = word_formatter(segments, str(lang), skipped,
+            write==stdout && workerData?.terminal);
           report();
         } else
           skipped += used/(4*rate);
@@ -332,7 +352,7 @@ function recognizer(diarizer){
       if (diarizer){
         const bytes = await recording(chunks);
         duration = bytes.length/(4*rate);
-        progress('Identifying speakers  '+time(duration));
+        progress('Identifying '+speakers+' speakers  '+time(duration));
         segments = diarizer.process(new Float32Array(bytes.buffer,
           bytes.byteOffset, bytes.length/4));
         chunks = [bytes];
@@ -371,17 +391,15 @@ function recognizer(diarizer){
 }
 
 async function main(args){
-  const speakers = args[0]=='--speakers';
-  if (speakers){
-    if (args[1]!='2')
-      throw Error('Use --speakers 2 for a two-person recording');
-    args = args.slice(2);
-  }
+  const speakers = speaker_count(args[0]);
+  if (speakers)
+    args = args.slice(1);
   const [input, output] = args;
   if (!input || args.length>2 || input=='--help' || input=='-h'){
-    console.error('Usage: tinyasr.js [--speakers 2] FILE [OUTPUT]\n'+
-      '       tinyasr.js [--speakers 2] DIR/ [OUTPUT_DIR/]\n'+
-      'Run setup-speakers.sh once before using --speakers 2.');
+    console.error('Usage: tinyasr.js [--speakers[=N]] FILE [OUTPUT]\n'+
+      '       tinyasr.js [--speakers[=N]] DIR/ [OUTPUT_DIR/]\n'+
+      'Use --speakers for two people, --speakers=3 for three, etc.\n'+
+      'Run setup-speakers.sh once before using --speakers.');
     process.exitCode = input=='--help' || input=='-h' ? 0 : 1;
     return;
   }
@@ -398,7 +416,7 @@ async function main(args){
   if (!files.length)
     return;
   progress('Loading TinyASR');
-  const transcribe = recognizer(speakers && speaker_model());
+  const transcribe = recognizer(speakers);
   for (const [i, file] of files.entries()){
     try {
       progress('['+(i+1)+'/'+files.length+'] '+path.basename(file)+'  Decoding audio');
@@ -421,7 +439,7 @@ async function main(args){
 }
 
 if (require.main!=module)
-  module.exports = {word_formatter};
+  module.exports = {speaker_count, word_formatter};
 else if (isMainThread && process.stderr.isTTY)
   run_terminal();
 else {
