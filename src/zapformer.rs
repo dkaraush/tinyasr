@@ -512,37 +512,36 @@ impl ZapAttn {
         // Precompute rel_w_basis = rel_w @ basis.T: (h * pd) x n_lags
         let rwb = gemm(&self.rel_w, h * pd, basis_p, None);
 
-        // Value & gates: vg_in_proj(x_vg) -> (t x 3*vdim), vectorized sigmoid
+        // Value & gates: vg_in_proj(x_vg) -> (t x 3*vdim), fused row-wise split + sigmoid + gate + causal mean.
         let vg = self.vg_in_proj.apply(x_vg, t);
         let mut v_all = any(t * vdim);
-        let mut g_in = any(t * vdim);
         let mut g_out = any(t * vdim);
-        for i in 0..t {
-            let src = &vg[i * 3 * vdim..(i + 1) * 3 * vdim];
-            v_all[i * vdim..(i + 1) * vdim].copy_from_slice(&src[..vdim]);
-            g_in[i * vdim..(i + 1) * vdim].copy_from_slice(&src[vdim..2 * vdim]);
-            g_out[i * vdim..(i + 1) * vdim].copy_from_slice(&src[2 * vdim..3 * vdim]);
-        }
-        give(vg);
-        sigmoid_inplace(&mut g_in);
-        sigmoid_inplace(&mut g_out);
-        for (v, &g) in v_all.iter_mut().zip(&g_in) {
-            *v *= g;
-        }
-        give(g_in);
-
-        // Causal weighted mean over gated v_all
         let mut wm = any(t * vdim);
+        let mut g_in_row = any(vdim);
         let mut cumsum = vec![0.0f32; vdim];
         for i in 0..t {
-            let vrow = &v_all[i * vdim..(i + 1) * vdim];
+            let src = &vg[i * 3 * vdim..(i + 1) * 3 * vdim];
+            let vrow = &mut v_all[i * vdim..(i + 1) * vdim];
+            let gorow = &mut g_out[i * vdim..(i + 1) * vdim];
             let wrow = &mut wm[i * vdim..(i + 1) * vdim];
+            vrow.copy_from_slice(&src[..vdim]);
+            g_in_row.copy_from_slice(&src[vdim..2 * vdim]);
+            gorow.copy_from_slice(&src[2 * vdim..3 * vdim]);
+            sigmoid_inplace(&mut g_in_row);
+            sigmoid_inplace(gorow);
             let inv_n = 1.0 / (i + 1) as f32;
-            for c in 0..vdim {
-                cumsum[c] += vrow[c];
-                wrow[c] = cumsum[c] * inv_n * self.wm_w[c];
-            }
+            crate::kernels::vector(#[inline(always)] || {
+                for c in 0..vdim {
+                    let v = vrow[c] * g_in_row[c];
+                    vrow[c] = v;
+                    let cs = cumsum[c] + v;
+                    cumsum[c] = cs;
+                    wrow[c] = cs * inv_n * self.wm_w[c];
+                }
+            });
         }
+        give(g_in_row);
+        give(vg);
 
         // Per-head Q, K*scale, P, V -> attention -> out_v (t x vdim)
         let k_scale = 1.0 / (qd as f32).sqrt();
@@ -694,7 +693,7 @@ impl ZapStack {
         let t = t_pad / self.ds;
         let full_dim = d0 * self.ds;
         let dim = self.dim;
-        let chunk_s = if chunk_size >= self.ds { chunk_size / self.ds } else { 0 };
+        let chunk_s = if chunk_size == 0 { 0 } else { (chunk_size / self.ds).max(1) };
 
         // Zero-copy downsample_by: x_full (t_pad x d0) is ALREADY row-major (t x (ds * d0))!
         let mut src = self.proj.apply(x_full, t);

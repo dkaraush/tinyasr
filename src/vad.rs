@@ -44,6 +44,12 @@ impl VadState {
     pub fn new() -> VadState {
         VadState { h: vec![0.0; H], c: vec![0.0; H], ctx: vec![0.0; CTX] }
     }
+
+    pub fn reset(&mut self) {
+        self.h.fill(0.0);
+        self.c.fill(0.0);
+        self.ctx.fill(0.0);
+    }
 }
 
 impl Default for VadState {
@@ -90,36 +96,68 @@ impl Vad {
         })
     }
 
-    /// Speech probability of the next 512 samples.
+    /// Speech probability of the next 512 samples (stack scratch buffers, NaN/Inf-safe, clamped to [-1, 1];
+    /// `gemm` returns pooled `Vec<f32>` buffers).
     pub fn chunk(&self, st: &mut VadState, x: &[f32]) -> f32 {
         assert_eq!(x.len(), CHUNK);
-        // context + chunk, reflect-padded by 64 on the right
-        let n = CTX + CHUNK;
-        let mut a = vec![0.0; n + 64];
+        const N: usize = CTX + CHUNK;
+        let mut a = [0.0f32; N + 64];
         a[..CTX].copy_from_slice(&st.ctx);
-        a[CTX..n].copy_from_slice(x);
+        for i in 0..CHUNK {
+            let v = x[i];
+            a[CTX + i] = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        }
         for i in 0..64 {
-            a[n + i] = a[n - 2 - i];
+            a[N + i] = a[N - 2 - i];
         }
-        st.ctx.copy_from_slice(&x[CHUNK - CTX..]);
+        st.ctx.copy_from_slice(&a[N - CTX..N]);
         // STFT magnitudes: 4 frames x 129 bins (time-major)
-        let t = (a.len() - 256) / 128 + 1;
-        let mut frames = vec![0.0; t * 256];
-        for (i, f) in frames.chunks_exact_mut(256).enumerate() {
-            f.copy_from_slice(&a[i * 128..i * 128 + 256]);
+        let mut frames = [0.0f32; 4 * 256];
+        for i in 0..4 {
+            frames[i * 256..(i + 1) * 256].copy_from_slice(&a[i * 128..i * 128 + 256]);
         }
-        let spec = gemm(&frames, t, &self.basis, None);
-        let mut h: Vec<f32> = spec.chunks_exact(258).flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt())).collect();
-        let (mut frames, mut ch) = (t, 129);
+        let spec = gemm(&frames, 4, &self.basis, None);
+        // Ping-pong fixed scratch buffers (max conv input = 4 * 129 * 3 = 1548 floats = 6 KiB)
+        let mut buf_a = [0.0f32; 4 * 129];
+        let mut buf_b = [0.0f32; 4 * 129];
+        let mut col = [0.0f32; 4 * 129 * 3];
+        for i in 0..4 {
+            let r = &spec[i * 258..(i + 1) * 258];
+            let dst = &mut buf_a[i * 129..(i + 1) * 129];
+            for k in 0..129 {
+                dst[k] = (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt();
+            }
+        }
+        let (mut nf, mut ch) = (4usize, 129usize);
+        let mut use_a = true;
         for c in &self.convs {
-            let out_t = (frames - 1) / c.stride + 1;
-            let col = im2col(&h, frames, ch, out_t, c.stride);
-            h = gemm(&col, out_t, &c.w, Some(&c.b));
-            h.iter_mut().for_each(|v| *v = v.max(0.0));
-            (frames, ch) = (out_t, c.w.n);
+            let out_t = (nf - 1) / c.stride + 1;
+            let (src, dst) = if use_a { (&buf_a[..nf * ch], &mut buf_b[..out_t * c.w.n]) } else { (&buf_b[..nf * ch], &mut buf_a[..out_t * c.w.n]) };
+            let cbuf = &mut col[..out_t * ch * 3];
+            cbuf.fill(0.0);
+            for t in 0..out_t {
+                let row = &mut cbuf[t * ch * 3..(t + 1) * ch * 3];
+                for j in 0..3 {
+                    let sidx = (t * c.stride + j) as isize - 1;
+                    if sidx < 0 || sidx as usize >= nf {
+                        continue;
+                    }
+                    let s = &src[sidx as usize * ch..(sidx as usize + 1) * ch];
+                    for (ii, &v) in s.iter().enumerate() {
+                        row[ii * 3 + j] = v;
+                    }
+                }
+            }
+            let h_out = gemm(cbuf, out_t, &c.w, Some(&c.b));
+            for (d, &v) in dst.iter_mut().zip(h_out.iter()) {
+                *d = v.max(0.0);
+            }
+            nf = out_t;
+            ch = c.w.n;
+            use_a = !use_a;
         }
-        // one frame of 128 left: LSTM cell (gates i, f, g, o)
-        let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
+        let h_final = if use_a { &buf_a[..H] } else { &buf_b[..H] };
+        let gi = gemm(h_final, 1, &self.w_ih, Some(&self.b));
         let gh = gemm(&st.h, 1, &self.w_hh, None);
         for j in 0..H {
             let g = |k: usize| gi[k * H + j] + gh[k * H + j];
@@ -130,22 +168,4 @@ impl Vad {
         let z: f32 = st.h.iter().zip(&self.out_w).map(|(h, w)| h.max(0.0) * w).sum::<f32>() + self.out_b;
         sigmoid(z)
     }
-}
-
-/// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch).
-pub fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize) -> Vec<f32> {
-    let mut col = vec![0.0; out_frames * ch * 3];
-    for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
-        for j in 0..3 {
-            let src = (t * stride + j) as isize - 1;
-            if src < 0 || src as usize >= frames {
-                continue;
-            }
-            let s = &x[src as usize * ch..(src as usize + 1) * ch];
-            for (i, v) in s.iter().enumerate() {
-                row[i * 3 + j] = *v;
-            }
-        }
-    }
-    col
 }

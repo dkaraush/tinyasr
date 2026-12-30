@@ -155,6 +155,7 @@ impl<'m> Transcription<'m> {
         let base_samp = self.base_frame * FR as usize;
         for f in self.base_frame + self.vf.len()..to {
             let end = (f + 1) * FR as usize;
+            let mut any_on = self.vad_in;
             while self.vad_done + CHUNK <= end {
                 let off = self.vad_done.saturating_sub(base_samp);
                 let Some(chunk) = self.audio.get(off..off + CHUNK) else {
@@ -162,9 +163,10 @@ impl<'m> Transcription<'m> {
                 };
                 let p = self.m.vad.chunk(&mut self.vad, chunk);
                 self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                any_on |= self.vad_in;
                 self.vad_done += CHUNK;
             }
-            self.vf.push(self.vad_in);
+            self.vf.push(any_on);
         }
     }
 

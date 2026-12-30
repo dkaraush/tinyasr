@@ -450,19 +450,18 @@ impl<'m> Session<'m> {
         // audio shows to go on; the open text is on screen either way)
         if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
             let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+            if heard && self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
+                let cut = at(j);
+                self.freeze(j + 1, cut, SR);
                 return;
             }
-            let cut = at(j);
-            self.freeze(j + 1, cut, SR);
-            return;
+            // Unconfirmed sentence end: fall through to CAP check so unbounded audio cannot stall.
         }
-        // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
+        // No confirmed dot: when the re-decoded audio passes CAP, cut at the longest pause (else penultimate word).
         if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
-            }
+            let j = longest_pause(ws).unwrap_or(ws.len() - 2);
+            let cut = at(j);
+            self.freeze(j + 1, cut, CTX);
         }
     }
 
