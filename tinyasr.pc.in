@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR_PC@
+includedir=@INCLUDEDIR_PC@
+
+Name: tinyasr
+Description: Lightweight on-device multilingual speech recognition (ASR + VAD + LID) C library
+URL: https://github.com/dkaraush/tinyasr
+Version: @VERSION@
+Libs: -L${libdir} -ltinyasr
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir}
