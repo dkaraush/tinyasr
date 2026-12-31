@@ -1,0 +1,141 @@
+{
+  "base": {
+    "affix_spacing_wer": 0.1746422526542545
+  },
+  "podcast": {
+    "affix_spacing_wer": 0.19772272657331896,
+    "weights_only": {
+      "read": {
+        "clips": 30,
+        "words": 1451,
+        "errors_before": 99,
+        "errors_after": 119,
+        "wer_before": 0.06822880771881461,
+        "wer_after": 0.08201240523776705,
+        "target": 0.017057201929703652,
+        "ratio": 0.8319327731092437,
+        "reduction": -0.202020202020202,
+        "reduction_pp_interval": [
+          -2.230072493683637,
+          -0.6105215629469364
+        ],
+        "cer_before": 0.03773244267918397,
+        "cer_after": 0.04784257086116628,
+        "latin_wer_before": 1.0,
+        "latin_wer_after": 1.25
+      },
+      "all": {
+        "clips": 70,
+        "words": 8300,
+        "errors_before": 1876,
+        "errors_after": 2033,
+        "wer_before": 0.22602409638554216,
+        "wer_after": 0.24493975903614457,
+        "target": 0.05650602409638554,
+        "ratio": 0.9227742252828333,
+        "reduction": -0.08368869936034118,
+        "reduction_pp_interval": [
+          -2.4729075821451834,
+          -1.3868512915040185
+        ],
+        "cer_before": 0.056796593514575826,
+        "cer_after": 0.07212577792335408,
+        "latin_wer_before": 1.25,
+        "latin_wer_after": 3.2
+      },
+      "free": {
+        "clips": 40,
+        "words": 6849,
+        "errors_before": 1777,
+        "errors_after": 1914,
+        "wer_before": 0.25945393488100454,
+        "wer_after": 0.2794568550153307,
+        "target": 0.06486348372025114,
+        "ratio": 0.9284221525600836,
+        "reduction": -0.07709622960045026,
+        "reduction_pp_interval": [
+          -2.7393871359379713,
+          -1.3895608339982768
+        ],
+        "cer_before": 0.06102196790844704,
+        "cer_after": 0.0775079028450242,
+        "latin_wer_before": null,
+        "latin_wer_after": null
+      }
+    },
+    "model": {
+      "base_sha256": "35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8",
+      "tuned_sha256": "abba254863fbc8ee0bd6369acd532a73c24cc26f15200d436d7c24115ed5e144",
+      "bytes": 34619127,
+      "changed": 925825
+    }
+  },
+  "mixed": {
+    "affix_spacing_wer": 0.20156947222649638,
+    "weights_only": {
+      "read": {
+        "clips": 30,
+        "words": 1451,
+        "errors_before": 99,
+        "errors_after": 129,
+        "wer_before": 0.06822880771881461,
+        "wer_after": 0.08890420399724328,
+        "target": 0.017057201929703652,
+        "ratio": 0.7674418604651163,
+        "reduction": -0.303030303030303,
+        "reduction_pp_interval": [
+          -3.2061202188285645,
+          -1.0308044339768998
+        ],
+        "cer_before": 0.03773244267918397,
+        "cer_after": 0.04802310886441596,
+        "latin_wer_before": 1.0,
+        "latin_wer_after": 1.2
+      },
+      "all": {
+        "clips": 70,
+        "words": 8300,
+        "errors_before": 1876,
+        "errors_after": 2072,
+        "wer_before": 0.22602409638554216,
+        "wer_after": 0.24963855421686748,
+        "target": 0.05650602409638554,
+        "ratio": 0.9054054054054054,
+        "reduction": -0.10447761194029859,
+        "reduction_pp_interval": [
+          -3.251245284476488,
+          -1.6588569224581904
+        ],
+        "cer_before": 0.056796593514575826,
+        "cer_after": 0.07517196200458566,
+        "latin_wer_before": 1.25,
+        "latin_wer_after": 3.8
+      },
+      "free": {
+        "clips": 40,
+        "words": 6849,
+        "errors_before": 1777,
+        "errors_after": 1943,
+        "wer_before": 0.25945393488100454,
+        "wer_after": 0.28369104978829024,
+        "target": 0.06486348372025114,
+        "ratio": 0.914565105506948,
+        "reduction": -0.09341586944288127,
+        "reduction_pp_interval": [
+          -3.6081844598435024,
+          -1.5016581924038406
+        ],
+        "cer_before": 0.06102196790844704,
+        "cer_after": 0.08118922812212397,
+        "latin_wer_before": null,
+        "latin_wer_after": null
+      }
+    },
+    "model": {
+      "base_sha256": "35464d05b0f542c898a1194fb7d5abcb99f2743760abcf4dc48934e08a0583c8",
+      "tuned_sha256": "06834725140662f9488c5f96ecffc8b1eb3386797fbb9b986ccb2ad3a1c97a46",
+      "bytes": 34619127,
+      "changed": 923915
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "episode": "413833719",
+  "reference": "article text with automatic outer alignment",
+  "base": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 259,
+    "chars": 4163,
+    "cer_errors": 288,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.266735324407827,
+    "cer": 0.06918087917367283,
+    "latin_wer": null
+  },
+  "fa": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 273,
+    "chars": 4163,
+    "cer_errors": 303,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.2811534500514933,
+    "cer": 0.0727840499639683,
+    "latin_wer": null
+  },
+  "conversation": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 273,
+    "chars": 4163,
+    "cer_errors": 303,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.2811534500514933,
+    "cer": 0.0727840499639683,
+    "latin_wer": null
+  },
+  "lexical": {
+    "n": 1,
+    "seconds": 507.06,
+    "words": 971,
+    "wer_errors": 276,
+    "chars": 4163,
+    "cer_errors": 301,
+    "latin_words": 0,
+    "latin_errors": 0,
+    "wer": 0.2842430484037075,
+    "cer": 0.0723036271919289,
+    "latin_wer": null
+  }
+}

@@ -19,6 +19,10 @@
 - **Spoken language identification**: `tinylid` (78 languages, 4-bit Whisper-tiny encoder, ~4 MiB) is part of the library, with its own C API (`include/tinylid.h`), and hears only the speech Silero VAD finds (`tinylid_set_vad`, `tinylid_speech`): music, noise and silence are left out.
 - **Portable & zero dependencies**: multi-threaded Rust library with SIMD kernels for ARM (`i8mm`, `dotprod`, NEON), x86_64 (AVX-512 VNNI, AVX-VNNI, AVX2, AVX), and WebAssembly (SIMD128, Relaxed SIMD).
 
+### Optional Persian and English fine-tuning
+
+See the [offline example, checkpoints and local evaluation](finetune/README.md) for Persian speech with English code-switching. The example uses the optional Rust `finetune` feature.
+
 ### Building (Native)
 
 ```bash

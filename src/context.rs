@@ -225,14 +225,14 @@ fn find_edge(edges: &[(u32, u16)], tok: u32) -> Option<u16> {
 
 /// Optimal SentencePiece BPE encoder (minimum pieces, tie-broken by lowest piece-ID sum = highest
 /// training frequency) restricted to one language's allowed token IDs.
-struct BpeEncoder<'a> {
+pub(crate) struct BpeEncoder<'a> {
     pieces: &'a [String],
     allowed: Vec<u32>,
     vocab_size: usize,
 }
 
 impl<'a> BpeEncoder<'a> {
-    fn new(pieces: &'a [String], allowed_ids: &[u32]) -> Self {
+    pub(crate) fn new(pieces: &'a [String], allowed_ids: &[u32]) -> Self {
         let mut allowed: Vec<u32> = allowed_ids
             .iter()
             .copied()
@@ -303,7 +303,7 @@ impl<'a> BpeEncoder<'a> {
     }
 
     /// Encode a single word or multi-word phrase (space-separated).
-    fn encode_phrase(&self, phrase: &str) -> Option<Vec<u32>> {
+    pub(crate) fn encode_phrase(&self, phrase: &str) -> Option<Vec<u32>> {
         let mut out = Vec::new();
         for w in phrase.split_whitespace() {
             let ids = self.encode_word(w)?;

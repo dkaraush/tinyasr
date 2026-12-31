@@ -2217,7 +2217,7 @@ impl Model {
         lang: usize,
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
-    ) -> Vec<Token> {
+    ) -> Vec<Hyp> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
@@ -2350,7 +2350,7 @@ impl Model {
                 h.logp += cg.finalize(h.ctx);
             }
         }
-        Model::best(&done)
+        done
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
@@ -2429,7 +2429,7 @@ impl Model {
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
-                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
+                    return Model::best(&self.beam_tdt(dur, enc, te, lang, beam, ctx));
                 }
                 let mut hyps = self.start_beam(lang);
                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
@@ -2780,5 +2780,191 @@ mod tests {
         assert_eq!(zap_chunk_slice(2, 8), Some((0, 2)));
         assert_eq!(zap_chunk_slice(10, 8), Some((0, 8)));
         assert_eq!(zap_chunk_slice(18, 8), Some((8, 16)));
+    }
+}
+
+#[cfg(feature = "finetune")]
+impl Model {
+    fn ranked_paths(
+        &self, enc: &[f32], frames: usize, lang: usize, beam: usize,
+        ctx: Option<&crate::context::ContextGraph>,
+    ) -> Vec<Hyp> {
+        let mut paths = crate::par::serial(|| {
+            if let Some(dur) = &self.dur {
+                self.beam_tdt(dur, enc, frames, lang, beam, ctx)
+            } else {
+                let mut paths = self.start_beam(lang);
+                self.beam_rnnt(enc, frames, lang, &mut paths, 0, beam, ctx);
+                if let Some(graph) = ctx {
+                    for h in &mut paths {
+                        h.logp += graph.finalize(h.ctx);
+                    }
+                }
+                paths
+            }
+        });
+        paths.reverse(); // best() resolves equal scores in favor of the last entry.
+        paths.sort_by(|a, b| b.logp.total_cmp(&a.logp));
+        paths.truncate(beam);
+        paths
+    }
+}
+
+/// Teacher-forced joiner inputs for modified RNN-T or token-duration transducers.
+#[cfg(feature = "finetune")]
+impl crate::Models {
+    /// Alternate full-context transcripts for one short span. The score is
+    /// the native beam log score, including any context bias and refund.
+    pub fn alternatives(
+        &self, pcm: &[f32], code: &str, beam: usize, terms: &[&str],
+    ) -> Result<Vec<(f32, String)>, String> {
+        let lang = self.one_lang(code)?;
+        let model = &self.asr;
+        if !(2..=32).contains(&beam) || pcm.len() > 30 * 16000 {
+            return Err("alternatives require beam 2..32 and at most 30 seconds".into());
+        }
+        let ctx = if terms.is_empty() { None } else {
+            model.build_context_phrases(lang, terms, 1.3)
+        };
+        self.with_threads(|| {
+            let Some((enc, frames)) = model.encode_audio(pcm, lang) else {
+                return Ok(Vec::new());
+            };
+            let paths = model.ranked_paths(&enc, frames, lang, beam, ctx.as_ref());
+            let mut out = Vec::new();
+            for h in paths {
+                let mut text = String::new();
+                for word in crate::text::words(&model.pieces, &h.toks, 0.) {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&crate::text::show_quotes(word.w, &model.langs[lang]));
+                }
+                if h.logp.is_finite() && !text.is_empty() && !out.iter().any(|(_, t)| t == &text) {
+                    out.push((h.logp, text));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Encode a short recording once, then export native beam hypotheses and
+    /// predictor states for discriminative training. No reference is supplied.
+    pub fn competing_paths(&self, pcm: &[f32], code: &str, beam: usize) -> Result<Vec<u8>, String> {
+        let lang = self.one_lang(code)?;
+        let model = &self.asr;
+        if !(2..=32).contains(&beam) || pcm.len() > 20 * 16000 {
+            return Err("expected beam 2..32 and at most 20 seconds of audio".into());
+        }
+        let ids = &model.joiner.out[lang].1;
+        if !ids.iter().copied().eq(0..ids.len() as u32) {
+            return Err("training requires contiguous output ids".into());
+        }
+        self.with_threads(|| {
+            let (enc, frames) = model.encode_audio(pcm, lang).ok_or("audio too short")?;
+            let paths = model.ranked_paths(&enc, frames, lang, beam, None);
+            let projected = model.joiner.enc.apply(&enc, frames);
+            let width = projected.len() / frames;
+            let mut data = Vec::new();
+            data.extend_from_slice(b"NB01");
+            for n in [frames, width, ids.len(), paths.len()] {
+                data.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+            for x in projected {
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+            for path in paths {
+                data.extend_from_slice(&path.logp.to_le_bytes());
+                data.extend_from_slice(&(path.toks.len() as u32).to_le_bytes());
+                for tok in &path.toks {
+                    data.extend_from_slice(&tok.id.to_le_bytes());
+                }
+                let mut state = Decoding::new(model, lang);
+                for token in core::iter::once(None).chain(path.toks.iter().map(Some)) {
+                    if let Some(tok) = token {
+                        model.advance(&mut state, tok.id);
+                    }
+                    for x in &state.out {
+                        data.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            Ok(data)
+        })
+    }
+
+    /// One-time calibration for the bilingual Persian branch in assisted decoding.
+    /// The English-only branch and the serialized checkpoint remain unchanged.
+    pub fn boost_latin_pieces(&mut self, amount: f32) -> Result<(), String> {
+        let fa = self.one_lang("fa")?;
+        let en = self.one_lang("en")?;
+        let model = &mut self.asr;
+        let limit = model.joiner.out[en].1.len();
+        let (linear, ids) = &mut model.joiner.out[fa];
+        if !amount.is_finite() || !(0.0..=3.0).contains(&amount) || limit != 1056 || ids.len() != 2080 {
+            return Err("unsupported calibration or bilingual model".into());
+        }
+        let bias = linear.b.as_mut().ok_or("missing output bias")?;
+        for (b, &id) in bias.iter_mut().zip(ids.iter()) {
+            if (id as usize) < limit {
+                let piece = &model.pieces[id as usize];
+                let word = piece.strip_prefix('▁').unwrap_or(piece);
+                if !word.is_empty() && word.bytes().all(|c| c.is_ascii_alphabetic()) {
+                    *b += amount;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn training_example(&self, pcm: &[f32], code: &str, reference: &str) -> Result<Vec<u8>, String> {
+        self.joiner_example(pcm, code, reference, false)
+    }
+
+    /// When raw is set, store the inputs to both projections instead of their outputs.
+    /// Both branches in the bilingual RNN-T have width 512.
+    pub fn joiner_example(&self, pcm: &[f32], code: &str, reference: &str, raw: bool) -> Result<Vec<u8>, String> {
+        let lang = self.one_lang(code)?;
+        let model = &self.asr;
+        let ids = &model.joiner.out[lang].1;
+        let bpe = crate::context::BpeEncoder::new(&model.pieces, ids);
+        let labels = bpe.encode_phrase(reference).ok_or("unencodable transcript")?;
+        self.with_threads(|| {
+            let (enc, frames) = model.encode_audio(pcm, lang).ok_or("audio too short")?;
+            if model.dur.is_none() && frames < labels.len() {
+                return Err("too many labels".into());
+            }
+            let mut state = Decoding::new(model, lang);
+            if raw && (model.dur.is_some() || model.lstm.is_some() || !model.lang_dec.is_empty()
+                || enc.len() != frames * state.out.len() || model.dec_dim != state.out.len()) {
+                return Err("unsupported raw projection inputs".into());
+            }
+            let projected = if raw { enc } else { model.joiner.enc.apply(&enc, frames) };
+            if raw {
+                state.out = model.decoder_y(&state.ctx);
+            }
+            let mut bytes = Vec::new();
+            for count in [frames, labels.len(), state.out.len(), ids.len()] {
+                bytes.extend_from_slice(&(count as u32).to_le_bytes());
+            }
+            for &id in ids.iter().chain(&labels) {
+                bytes.extend_from_slice(&id.to_le_bytes());
+            }
+            for x in projected.iter().chain(&state.out) {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            for id in labels {
+                if raw {
+                    state.ctx.push(id);
+                    state.out = model.decoder_y(&state.ctx);
+                } else {
+                    model.advance(&mut state, id);
+                }
+                for x in &state.out {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Ok(bytes)
+        })
     }
 }

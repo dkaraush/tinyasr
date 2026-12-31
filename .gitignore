@@ -1,3 +1,10 @@
 target/
 examples/
 Cargo.lock
+.venv/
+.local/
+work/
+__pycache__/
+*.pyc
+
+/release/

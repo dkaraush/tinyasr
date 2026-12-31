@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+dir="$(cd "$(dirname "$0")" && pwd)"
+mode="conversation"
+# The short training recipe does not build the extended conversation checkpoint.
+if [[ ! -s "$dir/en-fa-conversation.tzf" || ! -s "$dir/spacing.tsv" ]]; then
+    mode="assisted"
+fi
+if [[ "${1:-}" == --* ]]; then
+    mode="${1#--}"
+    shift
+fi
+if [[ $# != 1 || ! -f "$1" ]]; then
+    echo "Usage: transcribe [--assisted|--conversation|--lexical|--quality|--compact|--mixed|--refined|--mwer|--podcast|--en|--fa] FILE" >&2
+    exit 2
+fi
+command -v ffmpeg >/dev/null || { echo "Please install ffmpeg." >&2; exit 1; }
+args=("$dir/en-fa-tuned.tzf" "$dir/silero_vad.onnx" 4)
+case "$mode" in
+    conversation|lexical)
+        [[ -s "$dir/en-fa-conversation.tzf" && -s "$dir/spacing.tsv" ]] || { echo "Run the conversation recipe first" >&2; exit 1; }
+        lang=turns
+        args[0]="$dir/en-fa-conversation.tzf"
+        method=--balanced
+        if [[ "$mode" == lexical ]]; then
+            command -v python3 >/dev/null || { echo "The lexical option requires Python 3." >&2; exit 1; }
+            [[ -s "$dir/lexical.json" && -s "$dir/beam_runtime.py" ]] || { echo "Missing lexical scorer." >&2; exit 1; }
+            method=--paths
+        fi
+        args+=("$dir/tinylid.bin" "$dir/en-ru-uk.tzf" "$dir/fa.tzf" "$method" "$dir/spacing.tsv")
+        ;;
+    assisted) lang=turns; args+=("$dir/tinylid.bin" "$dir/en-ru-uk.tzf" "$dir/fa.tzf" --assist) ;;
+    quality) lang=turns; args+=("$dir/tinylid.bin" "$dir/en-ru-uk.tzf" "$dir/fa.tzf") ;;
+    compact) lang=turns; args+=("$dir/tinylid.bin") ;;
+    mixed) lang=fa ;;
+    mwer)
+        [[ -s "$dir/en-fa-mwer.tzf" ]] || { echo "Run the word error training recipe first" >&2; exit 1; }
+        lang=fa
+        args[0]="$dir/en-fa-mwer.tzf"
+        ;;
+    refined)
+        [[ -s "$dir/en-fa-refined.tzf" ]] || { echo "Run the refinement recipe first" >&2; exit 1; }
+        lang=fa
+        args[0]="$dir/en-fa-refined.tzf"
+        ;;
+    podcast)
+        [[ -s "$dir/en-fa-podcast.tzf" ]] || { echo "Run the extended recipe first" >&2; exit 1; }
+        lang=fa
+        args[0]="$dir/en-fa-podcast.tzf"
+        ;;
+    en) lang=en; args+=("$dir/tinylid.bin" "$dir/en-ru-uk.tzf" "$dir/fa.tzf") ;;
+    fa) lang=fa; args[0]="$dir/fa.tzf" ;;
+    *) echo "Unsupported mode: $mode" >&2; exit 2 ;;
+esac
+pcm="$(mktemp "${TMPDIR:-/tmp}/tinyasr.XXXXXXXX")"
+trap 'rm -f "$pcm"' EXIT
+ffmpeg -nostdin -v error -y -i "$1" -map 0:a:0 -ar 16000 -ac 1 -f f32le "$pcm"
+recognize() {
+    printf '%s\t%s\n' "$lang" "$pcm" | "$dir/bilingual" "${args[@]}"
+}
+if [[ "$mode" == lexical ]]; then
+    recognize | python3 -I -X utf8 "$dir/beam_runtime.py"
+else
+    recognize | cut -f2-
+fi
