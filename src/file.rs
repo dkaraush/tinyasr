@@ -45,6 +45,8 @@ pub struct Transcription<'m> {
     para: crate::tinypar::ParaState,
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
+    ctx_phrases: Option<crate::context::ContextGraph>, // the host's phrases alone, without the fillers
+    keep_fillers: bool,
     eof: bool,
 }
 
@@ -61,7 +63,7 @@ impl<'m> Transcription<'m> {
             vad: VadState::new(), vad_in: false, vad_done: 0,
             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
-            ctx_graph: None, eof: false,
+            ctx_graph: None, ctx_phrases: None, keep_fillers: false, eof: false,
         })
     }
 
@@ -71,19 +73,34 @@ impl<'m> Transcription<'m> {
     /// Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear biasing.
     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
         if sources.is_empty() || sources.iter().all(|(s, w)| s.trim().is_empty() || *w <= 0.0) {
-            self.ctx_graph = None;
+            self.favour(None);
             return;
         }
-        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score);
+        self.favour(self.m.asr.build_context(self.lang, sources, score));
     }
 
     /// Bias beam search toward explicit hotword phrases. Pass empty `phrases` to clear biasing.
     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
         if phrases.is_empty() {
-            self.ctx_graph = None;
+            self.favour(None);
             return;
         }
-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+        self.favour(self.m.asr.build_context_phrases(self.lang, phrases, score));
+    }
+
+    /// Keep the fillers ("um", "uh") in the text, which otherwise leaves most of them out: for transcripts that need the
+    /// words as they were said. Works beside [`Self::set_context_phrases`], in either order. English only for now, and
+    /// not when greedy (a beam of 1). Returns whether the language has fillers to keep.
+    pub fn set_keep_fillers(&mut self, keep: bool) -> bool {
+        self.keep_fillers = keep;
+        let phrases = self.ctx_phrases.take();
+        self.favour(phrases);
+        self.m.asr.context_with_fillers(self.lang, None).is_some()
+    }
+
+    fn favour(&mut self, phrases: Option<crate::context::ContextGraph>) {
+        self.ctx_graph = if self.keep_fillers { self.m.asr.context_with_fillers(self.lang, phrases.as_ref()) } else { phrases.clone() };
+        self.ctx_phrases = phrases;
     }
 
     /// Append a chunk of 16 kHz mono f32 samples. Ignored after [`Self::finish`].

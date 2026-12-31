@@ -2133,6 +2133,14 @@ impl Model {
         crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
     }
 
+    /// `phrases` with the fillers of the language favoured too. See [`crate::context::ContextGraph::with_fillers`].
+    pub fn context_with_fillers(&self, lang: usize, phrases: Option<&crate::context::ContextGraph>) -> Option<crate::context::ContextGraph> {
+        let (Some((_, ids)), Some(info)) = (self.joiner.out.get(lang), self.langs.get(lang)) else {
+            return phrases.cloned();
+        };
+        crate::context::ContextGraph::with_fillers(phrases, &self.pieces, ids, &info.code)
+    }
+
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
     /// language's tokens; the `beam` best (hypothesis, token) pairs survive, blank keeping the text; at most one token
     /// per frame; hypotheses with the same tokens are merged (log-add). Continues from `hyps`.

@@ -16,6 +16,19 @@ use alloc::vec::Vec;
 /// (strong enough to rescue rare / cross-script words without crowding out true paths).
 pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 
+/// Per-BPE-token bonus for a filler ("um", "uh"). Much larger than [`DEFAULT_CONTEXT_SCORE`]: the models were trained on
+/// text that leaves fillers out, so a filler heard clearly still scores well below blank. On the clips this was
+/// measured on, 5 kept most fillers and wrote none that was not said; 6 began to.
+pub const FILLER_SCORE: f32 = 5.0;
+
+/// The fillers of a language, as its text writes them. Empty: none known for it, and they stay out of the text.
+fn fillers(lang: &str) -> &'static [&'static str] {
+    match lang.split(['-', '_']).next() {
+        Some("en") => &["um", "Um", "uh", "Uh"],
+        _ => &[],
+    }
+}
+
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
 
@@ -33,6 +46,8 @@ pub struct ContextGraph {
     nodes: Vec<Node>,
     /// Fast O(1) root transition table indexed by token id (`0` = no root edge).
     root: Vec<u16>,
+    /// What it was built from, to build it again with the fillers.
+    seqs: Vec<(Vec<u32>, f32)>,
 }
 
 impl ContextGraph {
@@ -52,7 +67,7 @@ impl ContextGraph {
     pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
-        let mut seqs: Vec<Vec<u32>> = Vec::new();
+        let mut seqs: Vec<(Vec<u32>, f32)> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -71,8 +86,8 @@ impl ContextGraph {
             }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
-                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
-                        seqs.push(ids);
+                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.iter().any(|(s, _)| *s == ids) {
+                        seqs.push((ids, score));
                     }
                 }
             }
@@ -80,16 +95,26 @@ impl ContextGraph {
         if seqs.is_empty() {
             return None;
         }
-        Some(Self::from_token_seqs(&seqs, pieces.len(), score))
+        Some(Self::from_token_seqs(&seqs, pieces.len()))
     }
 
-    /// Build the Aho-Corasick automaton directly from token ID sequences (also used by unit tests).
-    pub(crate) fn from_token_seqs(seqs: &[Vec<u32>], vocab_size: usize, score: f32) -> Self {
+    /// `phrases` (or nothing) with the fillers of `lang` favoured too, by [`FILLER_SCORE`] whatever the phrases' own score.
+    /// `None` if there is nothing to favour.
+    pub fn with_fillers(phrases: Option<&Self>, pieces: &[String], allowed_ids: &[u32], lang: &str) -> Option<Self> {
+        let bpe = BpeEncoder::new(pieces, allowed_ids);
+        let mut seqs = phrases.map_or_else(Vec::new, |g| g.seqs.clone());
+        seqs.extend(fillers(lang).iter().filter_map(|w| Some((bpe.encode_phrase(w)?, FILLER_SCORE))));
+        if seqs.is_empty() { None } else { Some(Self::from_token_seqs(&seqs, pieces.len())) }
+    }
+
+    /// Build the Aho-Corasick automaton directly from token ID sequences, each with its per-token bonus (also used by
+    /// unit tests).
+    pub(crate) fn from_token_seqs(seqs: &[(Vec<u32>, f32)], vocab_size: usize) -> Self {
         let mut nodes = vec![Node { edges: Vec::new(), fail: 0, pending: 0.0, output: 0.0 }];
         let mut is_end = vec![false];
 
         // 1. Insert all sequences into trie.
-        for seq in seqs {
+        for (seq, _) in seqs {
             if seq.is_empty() {
                 continue;
             }
@@ -115,32 +140,40 @@ impl ContextGraph {
             n.edges.sort_unstable_by_key(|&(t, _)| t);
         }
 
-        // 2. BFS: compute pending/output scores and Aho-Corasick failure links.
+        // 2. Scores. A prefix that sequences share is worth the most any of them gives it: it is refunded or replaced
+        // by the sequence's own bonus. After a complete match the count starts again.
+        for (seq, score) in seqs {
+            let (mut cur, mut since) = (0usize, 0.0);
+            for (i, &tok) in seq.iter().enumerate() {
+                let Some(next) = find_edge(&nodes[cur].edges, tok) else {
+                    break;
+                };
+                cur = next as usize;
+                since += score;
+                if !is_end[cur] {
+                    nodes[cur].pending = nodes[cur].pending.max(since);
+                    continue;
+                }
+                if i + 1 == seq.len() {
+                    nodes[cur].output = nodes[cur].output.max(since);
+                }
+                since = 0.0;
+            }
+        }
+
+        // 3. BFS: Aho-Corasick failure links.
         let mut q = VecDeque::new();
         let root_edges = nodes[0].edges.clone();
         for &(_, child) in &root_edges {
             let c = child as usize;
             nodes[c].fail = 0;
-            if is_end[c] {
-                nodes[c].output = score;
-                nodes[c].pending = 0.0;
-            } else {
-                nodes[c].pending = score;
-            }
             q.push_back(c);
         }
 
         while let Some(u) = q.pop_front() {
-            let u_pending = nodes[u].pending;
             let u_edges = nodes[u].edges.clone();
             for &(tok, child) in &u_edges {
                 let c = child as usize;
-                if is_end[c] {
-                    nodes[c].output = u_pending + score;
-                    nodes[c].pending = 0.0;
-                } else {
-                    nodes[c].pending = u_pending + score;
-                }
                 let mut f = nodes[u].fail as usize;
                 while f != 0 && find_edge(&nodes[f].edges, tok).is_none() {
                     f = nodes[f].fail as usize;
@@ -151,7 +184,7 @@ impl ContextGraph {
             }
         }
 
-        // 3. Build O(1) root transition lookup table.
+        // 4. Build O(1) root transition lookup table.
         let mut root = vec![0u16; vocab_size.max(1)];
         for &(tok, child) in &nodes[0].edges {
             if (tok as usize) < root.len() {
@@ -159,7 +192,7 @@ impl ContextGraph {
             }
         }
 
-        ContextGraph { nodes, root }
+        ContextGraph { nodes, root, seqs: seqs.to_vec() }
     }
 
     /// Advance from `state` on emitted non-blank `token_id`, returning `(next_state, logp_delta)`.
@@ -498,7 +531,7 @@ mod tests {
     #[test]
     fn aho_corasick_complete_and_partial_refund() {
         // Phrase [10, 20, 30] with score 1.5
-        let cg = ContextGraph::from_token_seqs(&[vec![10, 20, 30]], 64, 1.5);
+        let cg = ContextGraph::from_token_seqs(&[(vec![10, 20, 30], 1.5)], 64);
 
         // Complete match: 10 -> 20 -> 30 -> 99
         let (s1, d1) = cg.step(0, 10);
@@ -518,6 +551,67 @@ mod tests {
         // Partial match cut off at EOF: 10 -> 20 -> finalize (must refund to exact 0.0!)
         let total_eof_partial = pd1 + pd2 + cg.finalize(p2);
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
+    }
+
+    /// Pieces as en-es-it-pt has them: "um" is a bare "▁" and "um", which "▁" + "ber" and other words begin with too.
+    fn filler_pieces() -> (Vec<String>, Vec<u32>) {
+        let pieces: Vec<String> =
+            ["<blk>", "▁", "um", "▁U", "m", "▁u", "h", "▁Air", "flow", "ber", "▁the"].into_iter().map(String::from).collect();
+        let allowed = (1..pieces.len() as u32).collect();
+        (pieces, allowed)
+    }
+
+    fn total(cg: &ContextGraph, tokens: &[u32]) -> f32 {
+        let (state, sum) = tokens.iter().fold((0, 0.0), |(state, sum), &t| {
+            let (next, delta) = cg.step(state, t);
+            (next, sum + delta)
+        });
+        sum + cg.finalize(state)
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn fillers_have_their_own_bonus_beside_the_phrases() {
+        let (pieces, allowed) = filler_pieces();
+        let names = ContextGraph::from_phrases(&pieces, &allowed, &["Airflow"], 1.3);
+        let cg = ContextGraph::with_fillers(names.as_ref(), &pieces, &allowed, "en").unwrap();
+
+        // "um" and "Uh", each time they are said
+        assert!(near(total(&cg, &[1, 2]), 2.0 * FILLER_SCORE));
+        assert!(near(total(&cg, &[10, 1, 2, 10, 3, 6]), 4.0 * FILLER_SCORE));
+        // the name keeps the score it was given
+        assert!(near(total(&cg, &[7, 8]), 2.6));
+        assert!(near(total(&cg, &[1, 2, 7, 8]), 2.0 * FILLER_SCORE + 2.6));
+        // a word that only begins like a filler, or a name cut short by one, gets nothing
+        assert!(near(total(&cg, &[1, 9]), 0.0));
+        assert!(near(total(&cg, &[7, 1, 2]), 2.0 * FILLER_SCORE));
+    }
+
+    #[test]
+    fn a_phrase_that_shares_a_prefix_with_a_filler_keeps_its_own_bonus() {
+        let (pieces, allowed) = filler_pieces();
+        // "ber" is "▁" + "ber" and "um the" is "▁" + "um" + "▁the"
+        let names = ContextGraph::from_phrases(&pieces, &allowed, &["ber", "um the"], 1.0);
+        let cg = ContextGraph::with_fillers(names.as_ref(), &pieces, &allowed, "en").unwrap();
+
+        assert!(near(total(&cg, &[1, 9]), 2.0));
+        assert!(near(total(&cg, &[1, 2, 10]), 2.0 * FILLER_SCORE + 1.0));
+        assert!(near(total(&cg, &[1, 2, 9]), 2.0 * FILLER_SCORE));
+    }
+
+    #[test]
+    fn a_language_with_no_known_fillers_is_left_as_it_was() {
+        let (pieces, allowed) = filler_pieces();
+
+        assert!(ContextGraph::with_fillers(None, &pieces, &allowed, "pt").is_none());
+        let names = ContextGraph::from_phrases(&pieces, &allowed, &["Airflow"], 1.3);
+        let cg = ContextGraph::with_fillers(names.as_ref(), &pieces, &allowed, "it").unwrap();
+        assert!(near(total(&cg, &[1, 2]), 0.0) && near(total(&cg, &[7, 8]), 2.6));
+        // a variant is its plain language
+        assert!(ContextGraph::with_fillers(None, &pieces, &allowed, "en-GB").is_some());
     }
 
     #[test]

@@ -486,6 +486,15 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
     s.s.set_context(&sources, score);
 }
 
+/// Keep the fillers ("um", "uh") in the text (`keep` non-zero), which otherwise leaves most of them out. Works beside
+/// the context above, in either order. English only for now, and not with a beam of 1. Returns 1 if the language has
+/// fillers to keep, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_keep_fillers(s: *mut CSession, keep: i32) -> i32 {
+    // SAFETY: s is null or came from tinyasr_session_new.
+    unsafe { s.as_mut() }.is_some_and(|x| x.s.set_keep_fillers(keep != 0)) as i32
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     if !s.is_null() {
@@ -532,6 +541,15 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
     f.f.set_context(&sources, score);
+}
+
+/// Keep the fillers ("um", "uh") in the text (`keep` non-zero), which otherwise leaves most of them out. Works beside
+/// the context above, in either order. English only for now, and not with a beam of 1. Returns 1 if the language has
+/// fillers to keep, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_keep_fillers(f: *mut CFile, keep: i32) -> i32 {
+    // SAFETY: f is null or came from tinyasr_file_new.
+    unsafe { f.as_mut() }.is_some_and(|x| x.f.set_keep_fillers(keep != 0)) as i32
 }
 
 /// Append `n` samples (16 kHz mono float) to the file transcription.

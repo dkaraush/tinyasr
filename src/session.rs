@@ -88,6 +88,8 @@ pub struct Session<'m> {
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
+    ctx_phrases: Option<crate::context::ContextGraph>, // the host's phrases alone, without the fillers
+    keep_fillers: bool,
 }
 
 impl<'m> Session<'m> {
@@ -140,6 +142,8 @@ impl<'m> Session<'m> {
             last_frozen: Vec::new(),
             committed: Vec::new(),
             ctx_graph: None,
+            ctx_phrases: None,
+            keep_fillers: false,
         })
     }
 
@@ -147,19 +151,34 @@ impl<'m> Session<'m> {
     /// `(text, weight)`. Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear.
     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
         if sources.is_empty() || sources.iter().all(|(s, w)| s.trim().is_empty() || *w <= 0.0) {
-            self.ctx_graph = None;
+            self.favour(None);
             return;
         }
-        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score);
+        self.favour(self.m.asr.build_context(self.lang, sources, score));
     }
 
     /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
         if phrases.is_empty() {
-            self.ctx_graph = None;
+            self.favour(None);
             return;
         }
-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+        self.favour(self.m.asr.build_context_phrases(self.lang, phrases, score));
+    }
+
+    /// Keep the fillers ("um", "uh") in the text, which otherwise leaves most of them out: for transcripts that need the
+    /// words as they were said. Works beside [`Self::set_context_phrases`], in either order. English only for now, and
+    /// not when greedy (a beam of 1). Returns whether the language has fillers to keep.
+    pub fn set_keep_fillers(&mut self, keep: bool) -> bool {
+        self.keep_fillers = keep;
+        let phrases = self.ctx_phrases.take();
+        self.favour(phrases);
+        self.m.asr.context_with_fillers(self.lang, None).is_some()
+    }
+
+    fn favour(&mut self, phrases: Option<crate::context::ContextGraph>) {
+        self.ctx_graph = if self.keep_fillers { self.m.asr.context_with_fillers(self.lang, phrases.as_ref()) } else { phrases.clone() };
+        self.ctx_phrases = phrases;
     }
 
     /// The session's language: the model's own code for the one given.
