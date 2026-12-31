@@ -1071,13 +1071,19 @@ fn conv3c<const CIN: usize>(x: &[f32], t: usize, f: usize, lin: &Linear, st: usi
 }
 
 impl Embed {
+    /// The first 2 of the 3 convolutions: features (t x 80) -> (t' x 39 x 32), t' = (t - 5) / 2 + 1.
+    fn lower(&self, feats: &[f32], t: usize) -> (Vec<f32>, usize, usize) {
+        // each output goes once the next convolution has read it
+        let (x0, t, f) = conv3(feats, t, 80, 1, &self.c0, 1, 1, 1, 0);
+        let x1 = conv3(&x0, t, f, 8, &self.c1, 2, 2, 0, 0);
+        give(x0);
+        x1
+    }
+
     /// Convolutions up to (not including) ConvNeXt: features (t x 80) -> (t' x 19 x 128), t' = (t - 7) / 2 + 1.
     /// `pad` rows of zeros before and after the output.
     fn convs(&self, feats: &[f32], t: usize, pad: usize) -> (Vec<f32>, usize) {
-        // each output goes once the next convolution has read it
-        let (x0, t, f) = conv3(feats, t, 80, 1, &self.c0, 1, 1, 1, 0);
-        let (x1, t, f) = conv3(&x0, t, f, 8, &self.c1, 2, 2, 0, 0);
-        give(x0);
+        let (x1, t, f) = self.lower(feats, t);
         let (x, t, _) = conv3(&x1, t, f, 32, &self.c2, 1, 2, 0, pad);
         give(x1);
         (x, t)
@@ -1119,6 +1125,75 @@ impl Embed {
         let mut y = self.out.apply(x, t);
         self.norm.apply(&mut y);
         y
+    }
+
+    /// Output rows `from..` of the whole front end over `lower`'s `x1` (`t1` x `f` x 32), and the count of all its
+    /// rows. A row reads 3 rows of the third convolution on each side (with 3 rows of zeros around them all), and row
+    /// k of that one reads rows k..k + 3 of `x1`.
+    fn upper(&self, x1: &[f32], t1: usize, f: usize, from: usize) -> (Vec<f32>, usize) {
+        let k = from.saturating_sub(3); // the first row of the third convolution read
+        let (rows, n, _) = conv3(&x1[k * f * 32..], t1 - k, f, 32, &self.c2, 1, 2, 0, 3);
+        let skip = (from - k) * FW * C3; // at `from` < 3 some of the leading zeros are read too
+        let x = self.convnext(&rows[skip..], n + 6 - (from - k));
+        drop(rows);
+        (self.finish(&x, n - (from - k)), k + n)
+    }
+
+    /// Whether `upper`'s rows are the same bits however many are computed in one call: the NEON, dot and i8mm integer
+    /// kernels take each row on its own. Elsewhere (f32 weights, other kernels) nothing is reused: not checked there.
+    fn row_exact(&self) -> bool {
+        use crate::kernels::Path;
+        matches!(crate::kernels::path(), Path::Neon | Path::Dot | Path::Mmla) && [&self.c2, &self.pw1, &self.pw2, &self.out].iter().all(|l| !matches!(l.w, Weight::F32(_)))
+    }
+}
+
+/// What a full-context pass of a live session computed before the encoder, kept for the next one over the same audio
+/// with more at its end. The fbank frames that read only samples the two share are taken over; the first 2
+/// convolutions are computed again (f32 products may round by the size of the batch, so only their output tells what
+/// is unchanged); the rest of the front end, most of its work, is taken over for every row that reads only rows of
+/// theirs with the same bits. Keyed by the values themselves, so whatever changed the audio (left context, pause
+/// compression, a cut) just shortens what is shared, and a pass through the cache gives bit for bit what one without
+/// it gives. About 8 MB for 20 s of audio.
+#[derive(Default)]
+pub(crate) struct FrontCache {
+    audio: Vec<f32>,
+    feats: Vec<f32>, // t x 80
+    x1: Vec<f32>,    // the second convolution's output
+    rows: Vec<f32>,  // the front end's output (before the language vector)
+    #[cfg(test)]
+    pub(crate) reused: usize, // rows taken over, all passes together
+}
+
+/// The length of the common start of `a` and `b`, bit for bit.
+fn same_prefix(a: &[f32], b: &[f32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x.to_bits() == y.to_bits()).count()
+}
+
+impl FrontCache {
+    /// The front end's output for `audio` (`t` fbank frames, at least 16): (rows x width, rows).
+    fn front(&mut self, emb: &Embed, audio: &[f32], t: usize) -> (Vec<f32>, usize) {
+        // fbank frames whose window lies in the samples both have (none of those is mirrored at an end)
+        let same = same_prefix(&self.audio, audio);
+        let kept = Fbank::num_ready(same).min(self.feats.len() / BINS).min(t);
+        self.audio.truncate(same);
+        self.audio.extend_from_slice(&audio[same..]);
+        self.feats.truncate(kept * BINS);
+        let new = Fbank::new().frames(audio, kept, t);
+        self.feats.extend_from_slice(&new);
+        let (x1, t1, f) = emb.lower(&self.feats, t);
+        // output row r reads rows r - 3 ..= r + 5 of the second convolution
+        let width = emb.out.n();
+        let from = (same_prefix(&self.x1, &x1) / (f * 32)).saturating_sub(5).min(self.rows.len() / width);
+        give(core::mem::replace(&mut self.x1, x1));
+        #[cfg(test)]
+        {
+            self.reused += from;
+        }
+        let (new, n) = emb.upper(&self.x1, t1, f, from);
+        self.rows.truncate(from * width);
+        self.rows.extend_from_slice(&new);
+        give(new);
+        (copy(&self.rows), n)
     }
 }
 
@@ -1848,13 +1923,18 @@ impl Model {
             return (Vec::new(), 0);
         };
         // the front end's buffers (each t x 19 x 128) go as soon as they are used, before the encoder runs
-        let (mut e, tc) = {
+        let (e, tc) = {
             // with ConvNeXt's 3 rows of zero context on each side
             let (rows, tc) = emb.convs(feats, t, 3);
             let x = emb.convnext(&rows, tc + 6);
             drop(rows);
             (emb.finish(&x, tc), tc)
         };
+        self.encode_rows(e, tc, lang)
+    }
+
+    /// The encoder over the front end's output (`tc` rows), in language `lang`.
+    fn encode_rows(&self, mut e: Vec<f32>, tc: usize, lang: usize) -> (Vec<f32>, usize) {
         let lv = &self.lang_vec[lang];
         e.chunks_exact_mut(lv.len()).for_each(|r| add(r, lv));
         self.encode(e, tc, None, &[])
@@ -2424,6 +2504,28 @@ impl Model {
         Some(self.encode_full(&feats, t, lang))
     }
 
+    /// `encode_audio` for a live session's passes: `cache` takes over what the last pass computed for the same audio
+    /// (tinyasr's own Zipformer2 encoder; a Zapformer pack computes everything).
+    fn encode_cached(&self, audio: &[f32], lang: usize, cache: &mut FrontCache) -> Option<(Vec<f32>, usize)> {
+        let t = Fbank::num_frames(audio.len());
+        let Some(emb) = self.embed.as_ref().filter(|e| self.zap.is_none() && e.row_exact()) else {
+            return self.encode_audio(audio, lang);
+        };
+        if t < 16 {
+            return None;
+        }
+        let (e, tc) = cache.front(emb, audio, t);
+        Some(self.encode_rows(e, tc, lang))
+    }
+
+    /// `full` with a live session's [`FrontCache`].
+    pub(crate) fn full_cached(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>, cache: &mut FrontCache) -> Vec<Token> {
+        match self.encode_cached(audio, lang, cache) {
+            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
+            None => Vec::new(),
+        }
+    }
+
     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
         let search = || {
@@ -2780,5 +2882,104 @@ mod tests {
         assert_eq!(zap_chunk_slice(2, 8), Some((0, 2)));
         assert_eq!(zap_chunk_slice(10, 8), Some((0, 8)));
         assert_eq!(zap_chunk_slice(18, 8), Some((8, 16)));
+    }
+}
+
+/// `FrontCache` against the uncached pass, bit for bit. Needs a model: `TINYASR_TEST_ASR` (a .tzf) and optionally
+/// `TINYASR_TEST_AUDIO` (16 kHz mono f32le speech; without it a synthetic signal); skipped without the model.
+#[cfg(all(test, feature = "std"))]
+mod front_cache_tests {
+    use super::*;
+    use crate::session::{FR, compress};
+
+    fn audio() -> Vec<f32> {
+        if let Ok(p) = std::env::var("TINYASR_TEST_AUDIO") {
+            let b = std::fs::read(p).unwrap();
+            return b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        }
+        let mut seed = 1u32;
+        (0..16000 * 24)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+                let on = (i / 9000) % 3 != 2;
+                if on { 0.1 * (i as f32 * 0.07 * (1.0 + (i / 9000) as f32 * 0.1)).sin() + 0.05 * noise } else { 0.001 * noise }
+            })
+            .collect()
+    }
+
+    /// Each pass through the cache against one without it.
+    fn same(m: &Model, cache: &mut FrontCache, x: &[f32], lang: usize, what: &str) {
+        let want = m.encode_audio(x, lang);
+        let got = m.encode_cached(x, lang, cache);
+        match (&want, &got) {
+            (Some((a, ta)), Some((b, tb))) => {
+                assert_eq!(ta, tb, "{what}: frames");
+                assert_eq!(a.len(), b.len(), "{what}: length");
+                let diff = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                assert_eq!(diff, 0, "{what}: values differ");
+            }
+            _ => assert_eq!(want.is_none(), got.is_none(), "{what}"),
+        }
+    }
+
+    #[test]
+    fn a_cached_pass_is_bit_identical() {
+        let Ok(path) = std::env::var("TINYASR_TEST_ASR") else { return };
+        let m = Model::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        run(&m);
+        // and on several threads
+        let exec = alloc::sync::Arc::new(crate::par::Exec::Pool(crate::par::Pool::new(3)));
+        crate::par::enter(Some(&exec), || run(&m));
+    }
+
+    fn run(m: &Model) {
+        let mut a = audio();
+        a.truncate(16000 * 20);
+        let fr = FR as usize;
+        let frames = a.len() / fr;
+        let loud: Vec<bool> = a.chunks_exact(fr).map(|f| f.iter().map(|v| v * v).sum::<f32>() / fr as f32 > 1e-4).collect();
+        let pass = |from: usize, to: usize, v: &[bool]| compress(&a[from * fr..to * fr], &v[from..to], from as i64).0;
+        let langs = m.langs.len();
+        let mut c = FrontCache::default();
+        let (mut to, mut from, mut step, mut n) = (3, 0, 1, 0);
+        while to <= frames {
+            let what = alloc::format!("frames {from}..{to}");
+            same(m, &mut c, &pass(from, to, &loud), (n / 7) % langs, &what);
+            if n % 5 == 0 {
+                // the same audio in every language
+                (0..langs).for_each(|l| same(m, &mut c, &pass(from, to, &loud), l, &what));
+            }
+            if n % 11 == 3 {
+                // the pauses compressed differently: speech flags that change in the middle
+                let other: Vec<bool> = (0..frames).map(|i| loud[i] && !(i % 90 < 60 && i > (from + to) / 2)).collect();
+                same(m, &mut c, &pass(from, to, &other), 0, &what);
+                same(m, &mut c, &pass(from, to, &vec![false; frames]), 0, &what);
+            }
+            n += 1;
+            step = step % 27 + 1;
+            to += step;
+            if to > from + 400 {
+                from += 137; // the left context moves
+            }
+        }
+        // a shorter pass, then a longer one again; lengths off the frame grid; too short; another recording
+        for len in [a.len() / 2, a.len() / 3, a.len() / 3 + 1, a.len() / 3 + 161, 2400, 2500, 100, 0, 40000, 40001] {
+            same(m, &mut c, &a[..len], 0, "cut");
+        }
+        let quiet: Vec<f32> = a[..80000].iter().map(|v| v * 0.5).collect();
+        same(m, &mut c, &quiet, 0, "other audio");
+        same(m, &mut c, &a[..80000], 0, "back");
+        // every length through the first rows, one sample off the start
+        for len in (2560..16000).step_by(799) {
+            same(m, &mut c, &a[..len], 0, "growing");
+            same(m, &mut c, &a[1..len + 1], 0, "shifted");
+        }
+        // the convolutions work in blocks of rows (93 and 364 rows here): a last block of a few rows rounds
+        // differently on Accelerate, so sweep the lengths around those ends
+        for t in (190..204).chain(724..746) {
+            same(m, &mut c, &a[..t * 160], 0, "block end");
+        }
+        assert!(!m.embed.as_ref().is_some_and(Embed::row_exact) || c.reused > 1000, "nothing was reused: {}", c.reused);
     }
 }
