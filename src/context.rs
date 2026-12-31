@@ -19,6 +19,10 @@ pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
 
+/// Maximum number of explicit phrases in a context graph; the rest are ignored. Even if each takes 3
+/// spellings of 12 tokens, the graph's nodes fit their u16 index.
+pub const MAX_CONTEXT_PHRASES: usize = 1024;
+
 #[derive(Clone, Debug)]
 struct Node {
     edges: Vec<(u32, u16)>, // sorted by token id
@@ -48,12 +52,12 @@ impl ContextGraph {
     }
 
     /// Build a context graph from explicit phrases using `pieces` and `allowed_ids`.
-    /// Returns `None` if none of the phrases encode into >= 2 valid tokens.
+    /// Returns `None` if none of the phrases encode into >= 2 valid tokens. Takes the first [`MAX_CONTEXT_PHRASES`].
     pub fn from_phrases(pieces: &[String], allowed_ids: &[u32], phrases: &[&str], score: f32) -> Option<Self> {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
-        for &raw in phrases.iter().take(MAX_PHRASES * 2) {
+        for &raw in phrases.iter().take(MAX_CONTEXT_PHRASES) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -577,6 +581,27 @@ mod tests {
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);
             let _ = cg.finalize(u16::MAX);
+        }
+    }
+
+    #[test]
+    fn long_phrase_lists_are_kept_whole() {
+        // 16 x 16 x 4 three-word names, "aa ba ca" ...: the last one counts as much as the first
+        let mut pieces: Vec<String> = vec!["<x>".into(); 13]; // ids 0 (blank) to 12 (<eou>) are not words
+        for (c, n) in [('a', 16), ('b', 16), ('c', 4)] {
+            pieces.extend((0..n).map(|i| format!("▁{c}{}", char::from(b'a' + i))));
+        }
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let ids: Vec<[u32; 3]> = (0..1024).map(|i| [13 + i / 64, 29 + i / 4 % 16, 45 + i % 4]).collect();
+        let names: Vec<String> = ids.iter().map(|w| w.map(|id| &pieces[id as usize]["▁".len()..]).join(" ")).collect();
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &refs, 1.0).unwrap();
+        for w in &ids {
+            let (s, sum) = w.iter().fold((0, 0.0), |(s, sum), &id| {
+                let (n, d) = cg.step(s, id);
+                (n, sum + d)
+            });
+            assert_eq!(sum + cg.finalize(s), 3.0, "{w:?}");
         }
     }
 

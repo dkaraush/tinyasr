@@ -154,6 +154,7 @@ impl<'m> Session<'m> {
     }
 
     /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
+    /// At most [`crate::MAX_CONTEXT_PHRASES`] are used, the first ones.
     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
         if phrases.is_empty() {
             self.ctx_graph = None;
