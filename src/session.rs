@@ -610,9 +610,10 @@ impl<'m> Session<'m> {
         let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
+        let overdue = overdue(self.pos, self.open0, self.full_at);
         if self.full_dirty
             && !onset
-            && (self.pos - self.full_at) as f64 >= self.gap
+            && (overdue || (self.pos - self.full_at) as f64 >= self.gap)
             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
         {
             self.redecode(false);
@@ -684,6 +685,10 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 }
 
 
+fn overdue(pos: i64, open0: i64, full_at: i64) -> bool {
+    pos - open0 >= CAP && pos - full_at >= CAP / 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,4 +711,11 @@ mod tests {
             assert!(!open_end(w, &km), "{w}");
         }
     }
+    #[test]
+    fn overdue_needs_cap_and_quarter() {
+        assert!(overdue(CAP, 0, CAP - CAP / 4));
+        assert!(!overdue(CAP - 1, 0, 0));
+        assert!(!overdue(CAP, 0, CAP - CAP / 4 + 1));
+    }
+
 }
