@@ -101,6 +101,9 @@ fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
         return Ok(k);
     } else if let Some(k) = codes.iter().position(|c| c.split(['-', '_']).next().is_some_and(|b| same(b, lang))) {
         return Ok(k);
+    } else if let Some(k) = lang.split(['-', '_']).next().and_then(|b| codes.iter().position(|c| same(c, b))) {
+        // a locale code such as "en-US" (what tinylid_detect gives back when it is in the candidates) for a model's "en"
+        return Ok(k);
     } else {
         "this model does not have the language given: "
     };
@@ -292,6 +295,12 @@ mod tests {
         assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no"), Ok(1));
         // also when the model has only one
         assert_eq!(one_lang(&["fa"], "fa"), Ok(0));
+        // locale codes fall back to their base language
+        assert_eq!(one_lang(&["en", "ru", "uk"], "en-US"), Ok(0));
+        assert_eq!(one_lang(&["en", "ru", "uk"], "ru_RU"), Ok(1));
+        assert_eq!(one_lang(&["en", "ru", "uk"], "UK-ua"), Ok(2));
+        assert_eq!(one_lang(&uz, "uz-Latn"), Ok(1));
+        assert!(one_lang(&["en", "ru", "uk"], "de-DE").is_err());
         assert!(one_lang(&["fa"], "").is_err());
         assert!(one_lang(&["fa"], "en").is_err());
         assert!(one_lang(&["fa"], "fa,en").is_err());
