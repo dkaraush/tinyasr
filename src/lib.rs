@@ -217,11 +217,17 @@ impl Models {
 
     /// Runs `body` with this instance's threads.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                pool::clear(); // the pass's temporary buffers
+            }
+        }
+        let _clear = ClearOnDrop;
         #[cfg(feature = "std")]
         let r = par::enter(self.exec.as_ref(), body);
         #[cfg(not(feature = "std"))]
         let r = body();
-        pool::clear(); // the pass's temporary buffers
         r
     }
 

@@ -24,3 +24,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# Opt-in unwinding profile for shared-library (`cdylib`) builds so the C ABI
+# (`c-api`) can catch panics at the FFI boundary without breaking `no_std` or
+# mobile staticlib builds that rely on `panic = "abort"`.
+[profile.release-cdylib]
+inherits = "release"
+panic = "unwind"

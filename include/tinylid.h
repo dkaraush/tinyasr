@@ -8,10 +8,14 @@
 extern "C" {
 #endif
 
-/* Spoken language identification (tinylid), part of tinyasr (one static library: tinyasr.h and this header). One
+/* Spoken language identification (tinylid), part of tinyasr (one library: tinyasr.h and this header). One
    model instance is immutable after loading and
    can be shared between threads; tinylid starts no threads of its own unless allowed (tinylid_set_threads). */
 typedef struct TinylidModel TinylidModel;
+
+/* Last error or caught internal panic on the calling thread (UTF-8, NUL-terminated), valid until the next
+ * tinyasr_* or tinylid_* call on the same thread, or NULL if the last call succeeded (or in no_std builds). */
+const char *tinyasr_last_error(void);
 
 /* Parses a model file (tinylid.bin). The bytes are copied; the buffer can be freed afterwards.
    Returns NULL if the data is not a valid model. */
