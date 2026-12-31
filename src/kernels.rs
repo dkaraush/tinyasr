@@ -671,6 +671,54 @@ pub fn silu4(x: &mut [f32]) {
     wasm::logistic4(x, true);
 }
 
+/// `swash` in place, vectorized on x86-64 AVX-512, aarch64 NEON, and WASM SIMD128.
+pub fn swash_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86() >= X86::Avx512 {
+        #[allow(unsafe_code)]
+        crate::par::chunks_mut(x, 16384, x.len() * 24, |_, c| unsafe { x86::swoosh_affine_avx512(c, 0.25, 4.0, 1.0, 0.078_315_42) });
+        return;
+    }
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let n = x.len() / 4 * 4;
+        swash4(&mut x[..n]);
+        for v in &mut x[n..] {
+            let y = 4.0 * *v - 1.0;
+            let sp = y.max(0.0) + ln(1.0 + exp(-y.abs()));
+            *v = 0.25 * sp - 0.08 * *v - 0.078_315_42;
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    map(x, |v| {
+        let y = 4.0 * v - 1.0;
+        let sp = y.max(0.0) + ln(1.0 + exp(-y.abs()));
+        0.25 * sp - 0.08 * v - 0.078_315_42
+    });
+}
+
+/// `silu` in place, vectorized on x86-64 AVX-512, aarch64 NEON, and WASM SIMD128: v / (1 + exp(-v)).
+pub fn silu_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if x86() >= X86::Avx512 {
+        #[allow(unsafe_code)]
+        crate::par::chunks_mut(x, 16384, x.len() * 16, |_, c| unsafe { x86::silu_avx512(c) });
+        return;
+    }
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let n = x.len() / 4 * 4;
+        silu4(&mut x[..n]);
+        for v in &mut x[n..] {
+            *v *= sigmoid(*v);
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128"))))]
+    map(x, |v| v * sigmoid(v));
+}
+
 /// `sigmoid` in place, vectorized on aarch64 NEON and WASM SIMD128: 1 / (1 + exp(-v)).
 pub fn sigmoid_inplace(x: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
@@ -4539,6 +4587,129 @@ mod x86 {
     use super::NR;
     use core::arch::x86_64::*;
 
+
+    /// Fast AVX-512 2^t polynomial for 16 lanes (matches NEON minimax polynomial, max abs err < 2e-5).
+    #[inline(always)]
+    unsafe fn exp2_avx512(t: __m512) -> __m512 {
+        unsafe {
+            let i = _mm512_roundscale_ps::<0x09>(t); // floor (TO_NEG_INF | NO_EXC)
+            let fr = _mm512_sub_ps(t, i);
+            let mut p = _mm512_set1_ps(0.001_333_355);
+            p = _mm512_fmadd_ps(p, fr, _mm512_set1_ps(0.009_618_129));
+            p = _mm512_fmadd_ps(p, fr, _mm512_set1_ps(0.055_504_11));
+            p = _mm512_fmadd_ps(p, fr, _mm512_set1_ps(0.240_226_5));
+            p = _mm512_fmadd_ps(p, fr, _mm512_set1_ps(core::f32::consts::LN_2));
+            p = _mm512_fmadd_ps(p, fr, _mm512_set1_ps(1.0));
+            let pow2 = _mm512_castsi512_ps(_mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvtps_epi32(i), _mm512_set1_epi32(127))));
+            _mm512_mul_ps(pow2, p)
+        }
+    }
+
+    /// AVX-512 `swash`/`swoosh`: a * softplus(b * x - shift) - 0.08 * x - c, in place.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    pub unsafe fn swoosh_affine_avx512(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
+        unsafe {
+            let v_a = _mm512_set1_ps(a);
+            let v_b = _mm512_set1_ps(b);
+            let v_nshift = _mm512_set1_ps(-shift);
+            let v_nc = _mm512_set1_ps(-c);
+            let v_008 = _mm512_set1_ps(0.08);
+            let v_zero = _mm512_setzero_ps();
+            let v_abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+            let v_nlog2e = _mm512_set1_ps(-core::f32::consts::LOG2_E);
+            let v_n126 = _mm512_set1_ps(-126.0);
+
+            let n = x.len();
+            let mut idx = 0;
+            let ptr = x.as_mut_ptr();
+            while idx + 64 <= n {
+                for u in 0..4 {
+                    let p = ptr.add(idx + u * 16);
+                    let v = _mm512_loadu_ps(p);
+                    let y = _mm512_fmadd_ps(v, v_b, v_nshift);
+                    let ay = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(y), v_abs_mask));
+                    let t = _mm512_max_ps(_mm512_mul_ps(ay, v_nlog2e), v_n126);
+                    let e = exp2_avx512(t);
+                    let mut q = _mm512_set1_ps(-0.006_452_612_6);
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.036_084_52));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.095_322_49));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.167_647_85));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.240_730_76));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.331_798_26));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.499_874_06));
+                    q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.999_996_4));
+                    let sp = _mm512_fmadd_ps(e, q, _mm512_max_ps(y, v_zero));
+                    let out = _mm512_fnmadd_ps(v_008, v, _mm512_fmadd_ps(v_a, sp, v_nc));
+                    _mm512_storeu_ps(p, out);
+                }
+                idx += 64;
+            }
+            while idx + 16 <= n {
+                let p = ptr.add(idx);
+                let v = _mm512_loadu_ps(p);
+                let y = _mm512_fmadd_ps(v, v_b, v_nshift);
+                let ay = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(y), v_abs_mask));
+                let t = _mm512_max_ps(_mm512_mul_ps(ay, v_nlog2e), v_n126);
+                let e = exp2_avx512(t);
+                let mut q = _mm512_set1_ps(-0.006_452_612_6);
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.036_084_52));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.095_322_49));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.167_647_85));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.240_730_76));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.331_798_26));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(-0.499_874_06));
+                q = _mm512_fmadd_ps(q, e, _mm512_set1_ps(0.999_996_4));
+                let sp = _mm512_fmadd_ps(e, q, _mm512_max_ps(y, v_zero));
+                let out = _mm512_fnmadd_ps(v_008, v, _mm512_fmadd_ps(v_a, sp, v_nc));
+                _mm512_storeu_ps(p, out);
+                idx += 16;
+            }
+            for v in &mut x[idx..] {
+                let y = b * *v - shift;
+                let sp = y.max(0.0) + super::ln(1.0 + super::exp(-y.abs()));
+                *v = a * sp - 0.08 * *v - c;
+            }
+        }
+    }
+
+    /// AVX-512 `silu`: x / (1 + exp(-x)), in place.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+    pub unsafe fn silu_avx512(x: &mut [f32]) {
+        unsafe {
+            let v_nlog2e = _mm512_set1_ps(-core::f32::consts::LOG2_E);
+            let v_126 = _mm512_set1_ps(126.0);
+            let v_n126 = _mm512_set1_ps(-126.0);
+            let v_one = _mm512_set1_ps(1.0);
+            let n = x.len();
+            let mut idx = 0;
+            let ptr = x.as_mut_ptr();
+            while idx + 64 <= n {
+                let v0 = _mm512_loadu_ps(ptr.add(idx));
+                let v1 = _mm512_loadu_ps(ptr.add(idx + 16));
+                let v2 = _mm512_loadu_ps(ptr.add(idx + 32));
+                let v3 = _mm512_loadu_ps(ptr.add(idx + 48));
+                let e0 = exp2_avx512(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v0, v_nlog2e), v_126), v_n126));
+                let e1 = exp2_avx512(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v1, v_nlog2e), v_126), v_n126));
+                let e2 = exp2_avx512(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v2, v_nlog2e), v_126), v_n126));
+                let e3 = exp2_avx512(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v3, v_nlog2e), v_126), v_n126));
+                _mm512_storeu_ps(ptr.add(idx), _mm512_div_ps(v0, _mm512_add_ps(v_one, e0)));
+                _mm512_storeu_ps(ptr.add(idx + 16), _mm512_div_ps(v1, _mm512_add_ps(v_one, e1)));
+                _mm512_storeu_ps(ptr.add(idx + 32), _mm512_div_ps(v2, _mm512_add_ps(v_one, e2)));
+                _mm512_storeu_ps(ptr.add(idx + 48), _mm512_div_ps(v3, _mm512_add_ps(v_one, e3)));
+                idx += 64;
+            }
+            while idx + 16 <= n {
+                let v = _mm512_loadu_ps(ptr.add(idx));
+                let e = exp2_avx512(_mm512_max_ps(_mm512_min_ps(_mm512_mul_ps(v, v_nlog2e), v_126), v_n126));
+                _mm512_storeu_ps(ptr.add(idx), _mm512_div_ps(v, _mm512_add_ps(v_one, e)));
+                idx += 16;
+            }
+            for v in &mut x[idx..] {
+                *v *= super::sigmoid(*v);
+            }
+        }
+    }
+
     /// `kernel` on AVX: R rows x 16 columns in 2R ymm accumulators; product, then sum (not fused): the same bits.
     #[inline(always)]
     unsafe fn kernel_avx<const R: usize>(a: *const f32, k: usize, panel: *const f32, init: &[f32; NR], out: &mut [[f32; NR]]) {
@@ -5917,4 +6088,29 @@ mod tests {
             }
         }
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_zapformer_activations_accuracy() {
+        if x86() < X86::Avx512 {
+            return;
+        }
+        for &n in &[0usize, 1, 7, 16, 17, 63, 64, 129, 513] {
+            let src: Vec<f32> = (0..n).map(|i| -20.0 + 40.0 * (i as f32) / (n.max(1) as f32)).collect();
+            let mut got = src.clone();
+            swash_inplace(&mut got);
+            for (&x, &g) in src.iter().zip(&got) {
+                let y = 4.0 * x - 1.0;
+                let want = 0.25 * (y.max(0.0) + ln(1.0 + exp(-y.abs()))) - 0.08 * x - 0.078_315_42;
+                assert!((g - want).abs() < 2e-5, "swash n={n} x={x} got={g} want={want}");
+            }
+            let mut got = src.clone();
+            silu_inplace(&mut got);
+            for (&x, &g) in src.iter().zip(&got) {
+                let want = x * sigmoid(x);
+                assert!((g - want).abs() < 2e-5, "silu n={n} x={x} got={g} want={want}");
+            }
+        }
+    }
+
 }
