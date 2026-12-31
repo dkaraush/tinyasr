@@ -6,12 +6,13 @@ test('engine selection leaves filenames intact', ()=>{
   const t = (flags, expected)=>{
     const args = [...flags, 'audio/', 'out/'];
     assert.deepEqual(options(args), {engine:'native', threads:2, beam:4, speakers:2,
-      ann:undefined, json:false, ...expected});
+      ann:undefined, json:false, list:undefined, ...expected});
     assert.deepEqual(args, ['audio/', 'out/']);
   };
   t([], {});
   t(['--speakers'], {});
   t(['--speakers=2'], {});
+  t(['--list=audio list.txt'], {list:'audio list.txt'});
   t(['--ann', '--json'], {ann:true, json:true});
   t(['--no-speakers'], {speakers:0});
   t(['--beam=1'], {beam:1});
@@ -30,6 +31,7 @@ test('invalid flags fail before reading the recording', ()=>{
   t('--threads=1.2');
   t('--threads=129');
   t('--beam=2');
+  t('--list=');
 });
 
 test('file status includes the batch index, audio position and real-time speed', ()=>{

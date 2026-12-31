@@ -5,7 +5,7 @@ import {once} from 'node:events';
 import {Worker} from 'node:worker_threads';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {jobs, transcript, replay, saveOutput} from '../cli/transcript.mjs';
+import {jobs, skipReason, transcript, replay, saveOutput} from '../cli/transcript.mjs';
 import tinyasr from '../tinyasr.js';
 
 test('directory input replaces extensions and JSON replay skips audio', t=>{
@@ -58,10 +58,44 @@ test('existing text skips model loading and replay continues to the next file', 
   assert.equal(skipped[0].end, true);
   assert.equal(tinyasr.progress_line(skipped[0], 80), '[1/1] a.wav  already done');
   writeFileSync(input+'a.json', 'invalid JSON');
+  const list = input+'file list.txt';
+  writeFileSync(input+'not audio.png', '');
+  const names = ['a.mp3', 'not audio.png', 'a.txt', 'a.json', 'a.wav'];
+  writeFileSync(list, '\uFEFF'+names.map(name=>input+name).join('\r\n\r\n')+'\r\n');
+  const listed = await run('--list='+list);
+  assert.deepEqual(listed.map(m=>m.msg), ['does not exist', 'not audio filename', 'already done']);
+  assert.equal(listed[2].prefix, '[5/5] '+input+'a.wav  ');
   writeFileSync(input+'b.json', JSON.stringify({version:1, duration:233.01, segments:[{start:0, text:'Hi'}]}));
   const lines = (await run('--json', input)).filter(m=>m.end);
   assert.deepEqual(lines.map(m=>m.msg).sort(), ['Replayed', 'already done']);
   assert.equal(lines.find(m=>m.msg=='Replayed').position, 233.01);
   assert.equal(readFileSync(input+'a.txt', 'utf8'), 'keep');
   assert.equal(readFileSync(input+'b.txt', 'utf8'), 'Hi\n');
+});
+
+test('list processes repeated paths in order and preserves partial outputs', t=>{
+  const dir = mkdtempSync(join(tmpdir(),'tinyasr-list-'))+'/';
+  t.after(()=>rmSync(dir, {recursive:true}));
+  const list = dir+'files.txt';
+  const names = ['one.WAV','one.txt','one.WAV','two.wav','one.mp3'];
+  writeFileSync(list, names.map(name=>dir+name).join('\n'));
+  for (const name of ['one.WAV','two.wav','one.mp3'])
+    writeFileSync(dir+name, '');
+  writeFileSync(dir+'one.json', 'original JSON');
+  writeFileSync(dir+'two.txt', 'original text');
+  const files = jobs({list}, ext=>['.wav','.mp3'].includes(ext));
+  const check = (i, reason)=>assert.equal(skipReason(files[i]), reason);
+  check(0, undefined);
+  saveOutput(files[0], ['new text'], {});
+  check(1, '');
+  check(2, 'already done');
+  check(3, undefined);
+  saveOutput(files[3], ['replacement'], {language:'en'});
+  check(4, 'output already used by '+dir+'one.WAV');
+  const read = name=>readFileSync(dir+name, 'utf8');
+  assert.equal(read('one.txt'), 'new text\n');
+  assert.equal(read('one.json'), 'original JSON');
+  assert.equal(read('two.txt'), 'original text');
+  assert.equal(JSON.parse(read('two.json')).language, 'en');
+  assert.throws(()=>jobs({list, json:true}), /--json/);
 });

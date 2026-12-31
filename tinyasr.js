@@ -9,7 +9,7 @@ const {once} = require('node:events');
 const {homedir} = require('node:os');
 const {gunzipSync} = require('node:zlib');
 
-const {jobs, transcript, replay, saveOutput} = require('./cli/transcript.mjs');
+const {jobs, skipReason, transcript, replay, saveOutput} = require('./cli/transcript.mjs');
 const speaker_model = require('./cli/diarize.cjs');
 
 const audio = new Set(('aac aif aiff alac amr ape au caf flac m4a m4b mka '+
@@ -353,7 +353,7 @@ async function recognizer({speakers, engine, threads, beam, ann}, workers){
 
 function options(args){
   let speakers = 2, threads, beam = 4, engine = 'native';
-  let ann, json = false;
+  let ann, json = false, list;
   while (args[0]?.startsWith('--') && args[0]!='--help'){
     const arg = args.shift();
     if (arg=='--')
@@ -365,6 +365,8 @@ function options(args){
       speakers = 0;
     else if (arg=='--json')
       json = true;
+    else if (arg.startsWith('--list=') && arg.length>7)
+      list = arg.slice(7);
     else if (arg=='--ann' || arg=='--no-ann')
       ann = arg=='--ann';
     else if (/^--engine=(native|wasm|relaxed)$/.test(arg))
@@ -377,24 +379,26 @@ function options(args){
       throw Error('Invalid option '+arg+' (see --help)');
   }
   threads ??= engine=='native' ? 2 : 1;
-  return {speakers, engine, threads, beam, ann, json};
+  return {speakers, engine, threads, beam, ann, json, list};
 }
 
 async function main(args){
   const config = options(args);
-  const [input, output] = args;
-  if (!input || args.length>2 || input=='--help' || input=='-h'){
+  const help = args[0]=='--help' || args[0]=='-h';
+  if (help || (config.list ? args.length>1 : !args.length || args.length>2)){
     console.error('Usage: tinyasr.js [options] FILE [OUTPUT]\n'+
       '       tinyasr.js [options] DIR/ [OUTPUT_DIR/]\n'+
+      '       tinyasr.js [options] --list=FILES [OUTPUT_DIR/]  (one audio path per line)\n'+
       'Options: --engine=wasm|relaxed|native --threads=N --beam=1|4\n'+
       'Defaults: --engine=native --threads=2 --beam=4\n'+
       'Run ./cli/build-native.sh once or use --engine=wasm.\n'+
       'Default --speakers=2. Use --speakers=N or --no-speakers.\n'+
       '--ann timestamps sentences. --json replays transcripts. --no-ann removes timestamps.\n'+
       'Run ./setup-speakers.sh once to install speaker models.');
-    process.exitCode = input=='--help' || input=='-h' ? 0 : 1;
+    process.exitCode = help ? 0 : 1;
     return;
   }
+  const [input, output] = config.list ? [undefined, args[0]] : args;
   const files = jobs({...config, input, output}, ext=>audio.has(ext.slice(1)));
   if (!files.length)
     return;
@@ -410,10 +414,11 @@ async function process_files(files, config, workers){
   let transcribe;
   for (const [i, job] of files.entries()){
     const {file, dest} = job;
-    prefix = '['+(i+1)+'/'+files.length+'] '+path.basename(file)+'  ';
+    prefix = '['+(i+1)+'/'+files.length+'] '+(config.list ? file : path.basename(file))+'  ';
     const started = performance.now();
-    if (dest && fs.existsSync(dest)){
-      progress('already done', true, null);
+    const skip = skipReason(job);
+    if (skip!==undefined){
+      if (skip) progress(skip, true, null);
       continue;
     }
     if (!config.json && !transcribe){

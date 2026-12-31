@@ -1,15 +1,37 @@
 // Shared by the two standalone CLIs. All times use the original audio clock.
 import {existsSync, readFileSync, readdirSync, statSync, writeFileSync} from 'node:fs';
-import {basename, extname, join, resolve} from 'node:path';
+import {homedir} from 'node:os';
+import {basename, dirname, extname, join, resolve} from 'node:path';
 
-export function jobs({input, output, json}, isAudio){
-  const batch = input.endsWith('/');
-  if (!input || output!==undefined && (!output || output.endsWith('/')!=batch))
-    throw Error('Use FILE [OUTPUT] or DIR/ [OUTPUT_DIR/]');
+function expandHome(file){
+  return file.startsWith('~/') ? join(homedir(), file.slice(2)) : file;
+}
+
+function listJobs(list, output, isAudio){
+  const listOutputs = new Map();
+  const lines = readFileSync(expandHome(list), 'utf8').replace(/^\uFEFF/, '').split(/\r\n?|\n/);
+  return lines.filter(line=>line.trim()).map(line=>{
+    const file = expandHome(line);
+    const ext = extname(file);
+    if (!isAudio(ext.toLowerCase()))
+      return {file, listOutputs};
+    const stem = join(output || dirname(file), basename(file, ext));
+    return {file, dest:stem+'.txt', sidecar:stem+'.json', listOutputs};
+  });
+}
+
+export function jobs({input, output, json, list}, isAudio){
+  const batch = !!list || input?.endsWith('/');
+  if (list && json)
+    throw Error('--list expects audio files and cannot be combined with --json');
+  if ((!list && !input) || output!==undefined && (!output || output.endsWith('/')!=batch))
+    throw Error('Use FILE [OUTPUT], DIR/ [OUTPUT_DIR/] or --list=FILES [OUTPUT_DIR/]');
   if (!batch && statSync(input).isDirectory())
     throw Error('Append / to the input directory');
   if (batch && output && !statSync(output).isDirectory())
     throw Error('Output must be an existing directory');
+  if (list)
+    return listJobs(list, output, isAudio);
   const files = batch ? readdirSync(input, {withFileTypes:true})
     .filter(f=>f.isFile() && (json ? /\.json$/i.test(f.name) : isAudio(extname(f.name).toLowerCase())))
     .map(f=>join(input, f.name)) : [input];
@@ -32,6 +54,31 @@ export function jobs({input, output, json}, isAudio){
     }
     return {file, dest, sidecar};
   });
+}
+
+// Check each entry when reached. Earlier recordings may have created its outputs.
+export function skipReason({file, dest, sidecar, listOutputs}){
+  if (!listOutputs)
+    return dest && existsSync(dest) ? 'already done' : undefined;
+  const source = statSync(file, {throwIfNoEntry:false});
+  if (!source)
+    return 'does not exist';
+  if (!dest || !source.isFile())
+    return /\.(txt|json)$/i.test(file) ? '' : 'not audio filename';
+  const key = resolve(dest), previous = listOutputs.get(key);
+  if (previous && previous!=resolve(file))
+    return 'output already used by '+previous;
+  let complete = true;
+  for (const path of [dest, sidecar]){
+    const out = statSync(path, {throwIfNoEntry:false});
+    if (!out)
+      complete = false;
+    else if (!out.isFile())
+      return 'expected an output file at '+path;
+  }
+  listOutputs.set(key, resolve(file));
+  if (complete)
+    return 'already done';
 }
 
 function clock(seconds){
@@ -169,10 +216,11 @@ export function replay(file, options, write){
   return data;
 }
 
-export function saveOutput({dest, sidecar}, pieces, data){
-  if (sidecar){
+export function saveOutput({dest, sidecar, listOutputs}, pieces, data){
+  if (sidecar && (!listOutputs || !existsSync(sidecar))){
     const json = JSON.stringify(data, (key, value)=>ArrayBuffer.isView(value) ? Array.from(value) : value, 2);
     writeFileSync(sidecar, json+'\n');
   }
-  writeFileSync(dest, pieces.join('')+'\n');
+  if (!listOutputs || !existsSync(dest))
+    writeFileSync(dest, pieces.join('')+'\n');
 }
