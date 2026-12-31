@@ -383,7 +383,18 @@ impl<'m> Session<'m> {
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
+        // With left context a re-decode can time the first word of the new sentence a little before the cut
+        // (issue #30: "Am" at 5.08 with o0 5.10). Keep words up to 250 ms before the cut, unless they are one
+        // of the last frozen words, which the re-decode legitimately re-times.
+        const KEEP_BEFORE_CUT: f64 = 0.25;
+        let mut open: Vec<W> = all
+            .into_iter()
+            .filter(|w| {
+                w.t >= o0
+                    || (w.t >= o0 - KEEP_BEFORE_CUT
+                        && !self.last_frozen.iter().any(|(_, f)| f == &norm(&w.w)))
+            })
+            .collect();
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
