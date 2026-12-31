@@ -48,12 +48,17 @@ static napi_value detect(napi_env env, napi_callback_info info) {
     void *pcm, *langs;
     size_t size, len;
     char lang[32];
+    float probability = 0;
     if (!buffer(env, a[0], &pcm, &size) || size%4 || (uintptr_t)pcm%_Alignof(float) ||
         !buffer(env, a[1], &langs, &len) || ((char *)langs)[len-1] ||
-        tinylid_detect(s->lid, pcm, size/4, langs, lang, sizeof lang, NULL) < 0)
+        tinylid_detect(s->lid, pcm, size/4, langs, lang, sizeof lang, &probability) < 0)
         return error(env, "Language detection failed");
-    napi_value out;
-    napi_create_string_utf8(env, lang, NAPI_AUTO_LENGTH, &out);
+    napi_value out, language, score;
+    napi_create_object(env, &out);
+    napi_create_string_utf8(env, lang, NAPI_AUTO_LENGTH, &language);
+    napi_create_double(env, probability, &score);
+    napi_set_named_property(env, out, "language", language);
+    napi_set_named_property(env, out, "probability", score);
     return out;
 }
 

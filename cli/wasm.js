@@ -100,16 +100,18 @@ async function create(lid, vad, threads, relaxed, workers){
   if (threads>1)
     x.tinylid_set_parallel_for(detector, x.tinyasr_web_parallel_for(), 0, threads);
   const lang = x.tinyasr_alloc(32), err = x.tinyasr_alloc(512);
+  const probability = x.tinyasr_alloc(4);
   const pcm = x.tinyasr_alloc(60*16000*4);
   let model, file;
   return {
     detect(bytes, candidates){
       new Uint8Array(memory.buffer, pcm, bytes.length).set(bytes);
       const found = with_bytes(candidates, p=>
-        x.tinylid_detect(detector, pcm, bytes.length/4, p, lang, 32, 0));
+        x.tinylid_detect(detector, pcm, bytes.length/4, p, lang, 32, probability));
       if (found<0)
         throw Error('Language detection failed');
-      return found ? str(lang) : '';
+      return {language:found ? str(lang) : '',
+        probability:new Float32Array(memory.buffer, probability, 1)[0]};
     },
     load(bytes, vad, para){
       if (model)

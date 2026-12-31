@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // tinyasr.js [options] FILE [OUTPUT]       stdout if OUTPUT is omitted
-// tinyasr.js [options] DIR/ [OUTPUT_DIR/]  append .txt to each audio filename
+// tinyasr.js [options] DIR/ [OUTPUT_DIR/]  write STEM.txt and STEM.json
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawn, spawnSync} = require('node:child_process');
@@ -9,20 +9,40 @@ const {once} = require('node:events');
 const {homedir} = require('node:os');
 const {gunzipSync} = require('node:zlib');
 
+const {jobs, transcript, replay, saveOutput} = require('./cli/transcript.mjs');
+const speaker_model = require('./cli/diarize.cjs');
+
 const audio = new Set(('aac aif aiff alac amr ape au caf flac m4a m4b mka '+
   'mp1 mp2 mp3 mp4 mpa mpeg mpg oga ogg opus wav wave weba webm wma').split(' '));
 const rate = 16000;
 const format = ['-map', '0:a:0', '-ac', '1', '-ar', ''+rate, '-f', 'f32le'];
 
 function time(seconds){
-  return Math.floor(seconds/60)+':'+String(Math.floor(seconds%60)).padStart(2, '0');
+  const pad = n=>(''+Math.floor(n)).padStart(2, '0');
+  return pad(seconds/60)+':'+pad(seconds%60);
 }
 
-function progress(msg, end=false){
+let prefix = '';
+
+function progress_line({prefix, position, duration, msg, end}, width){
+  const status = position==null ? msg :
+    time(position)+(duration ? ' / '+time(duration) : '')+'  '+msg;
+  const room = Math.max(prefix.indexOf(']')+2, width-status.length-3);
+  if (!end && prefix.length>room+3)
+    prefix = prefix.slice(0, room)+'…  ';
+  return prefix+status;
+}
+
+function progress(msg, end=false, position=0, duration){
+  const line = {prefix, position, duration, msg, end};
   if (parentPort)
-    parentPort.postMessage({msg, end});
+    parentPort.postMessage(line);
   else
-    console.error(msg);
+    console.error(progress_line(line, Infinity));
+}
+
+function completed({duration, elapsedSeconds}){
+  return 'Done ('+(duration/elapsedSeconds).toFixed(2)+'x)';
 }
 
 function stdout(text){
@@ -32,18 +52,17 @@ function stdout(text){
     process.stdout.write(text);
 }
 
-// Recognition runs synchronously in the worker. Keep the terminal clock
-// running even during a long call to the model.
+// Draw progress and streamed text in order on the terminal thread.
 function run_terminal(){
   const worker = new Worker(__filename, {argv: process.argv.slice(2),
     workerData: {terminal: !!process.stdout.isTTY}});
-  let line, started = Date.now();
+  let line;
   function draw(){
     if (line)
-      process.stderr.write('\r\x1b[2K'+time((Date.now()-started)/1000)+'  '+line);
+      process.stderr.write('\r\x1b[2K'+progress_line(line, (process.stderr.columns || 80)-1));
   }
-  const timer = setInterval(draw, 1000);
-  worker.on('message', ({msg, end, text})=>{
+  worker.on('message', event=>{
+    const {text} = event;
     if (text!==undefined){
       // Clear the status line before printing speech on the same terminal.
       if (process.stdout.isTTY)
@@ -56,16 +75,14 @@ function run_terminal(){
       }
       return;
     }
-    line = msg;
+    line = event;
     draw();
-    if (end){
+    if (line.end){
       process.stderr.write('\n');
-      line = '';
-      started = Date.now();
+      line = undefined;
     }
   });
   worker.on('exit', code=>{
-    clearInterval(timer);
     process.exitCode = code;
   });
 }
@@ -83,9 +100,9 @@ async function decode_wasm(file){
     } finally {
       delete globalThis.self;
     }
-    ff.setProgress(({progress: fraction})=>{
+    ff.setProgress(({progress: fraction, time: us})=>{
       if (fraction>0 && fraction<=1)
-        progress('Decoding audio '+Math.floor(100*fraction)+'%');
+        progress('Decoding audio '+Math.floor(100*fraction)+'%', false, us/1e6);
     });
   }
   const input = 'input'+path.extname(file);
@@ -140,101 +157,67 @@ function speaker_count(arg){
   return +value;
 }
 
-function speaker_model(count){
-  const dir = path.join(homedir(), '.cache/tinyasr');
-  const addon = path.join(dir, 'node_modules/sherpa-onnx-node');
-  const segmentation = path.join(dir, 'segmentation.onnx');
-  const embedding = path.join(dir, 'embedding.onnx');
-  if (![addon, segmentation, embedding].every(file=>fs.existsSync(file)))
-    throw Error('Run '+path.join(__dirname, 'setup-speakers.sh')+' first');
-  const {OfflineSpeakerDiarization} = require(addon);
-  return new OfflineSpeakerDiarization({
-    segmentation: {pyannote: {model: segmentation, windowShiftRatio: 0.1}},
-    embedding: {model: embedding},
-    clustering: {numClusters: count, threshold: 0.5},
-    minDurationOn: 0.2, minDurationOff: 0.5,
-  });
-}
-
 // Feed both models the same recording so their timestamps share an origin.
 async function recording(chunks){
   const parts = [];
-  for await (const chunk of chunks)
+  let bytesRead = 0, second = 0;
+  for await (const chunk of chunks){
     parts.push(chunk);
+    bytesRead += chunk.length;
+    const pos = Math.floor(bytesRead/(4*rate));
+    if (!ff && pos>second){
+      second = pos;
+      progress('Decoding audio', false, pos);
+    }
+  }
   const bytes = parts.length==1 ? parts[0] : Buffer.concat(parts);
   if (!bytes.length || bytes.length%4)
     throw Error('Missing or incomplete decoded audio');
   return bytes;
 }
 
-// Keep the speaker and word spacing across TinyASR pieces. Times in the
-// transcript start after any leading silence skipped by language detection.
-function word_formatter(segments, lang, skipped=0, terminal=false){
-  const labels = lang=='he' ? 'אבגדהוזחטיכלמנסעפצקרשת' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  const ids = new Map();
-  let current, first = 0, space = false, newline = '';
-  segments?.sort((a, b)=>a.start-b.start);
-  function speaker(start, end){
-    // Prefer the greatest overlap, or the nearest segment in a gap.
-    // When both people speak at once, keep the previous speaker on ties.
-    while (first+1<segments.length && segments[first].end<start &&
-      segments[first+1].end<start)
-    {
-      first++;
+// Preserve TinyASR's original words, including paragraph tokens. Recognition
+// restarts its clock after leading silence skipped by language detection.
+function word_window(raw, skipped){
+  let text = '';
+  const words = [];
+  for (const w of raw){
+    if (text && !text.endsWith('\n') && !w.join && !w.text.startsWith('\n'))
+      text += ' ';
+    const from = text.length;
+    text += w.text;
+    if (w.text.trim()){
+      words.push({...w, from, to:text.length,
+        start:w.start+skipped, end:w.end+skipped});
     }
-    let best = -Infinity, id;
-    for (let i = first; i<segments.length; i++){
-      const s = segments[i];
-      const score = Math.min(end, s.end)-Math.max(start, s.start);
-      if (score>best || score==best && s.speaker==current){
-        best = score;
-        id = s.speaker;
-      }
-      if (s.start>end)
-        break;
-    }
-    if (id==undefined)
-      throw Error('No speaker found for the transcribed speech');
-    if (!ids.has(id)){
-      let label = '';
-      for (let n = ids.size; n>=0; n = Math.floor(n/labels.length)-1)
-        label = labels[n%labels.length]+label;
-      ids.set(id, label);
-    }
-    return id;
   }
-  return words=>{
-    let piece = '';
-    for (const word of words){
-      if (segments){
-        if (word.text.startsWith('\n')){
-          newline = word.text;
-          continue;
-        }
-        const id = speaker(word.start+skipped, word.end+skipped);
-        // The terminal progress display puts each new piece on its own line.
-        const new_line = terminal && !piece;
-        if (current!=id || newline || new_line){
-          if (current!=undefined && !new_line)
-            piece += newline || '\n';
-          piece += ids.get(id)+': ';
-          current = id;
-          newline = '';
-          space = false;
-        }
-      }
-      if (space && !word.join && !word.text.startsWith('\n'))
-        piece += ' ';
-      piece += word.text;
-      space = !word.text.endsWith('\n');
+  return {text, raw, words, join:raw[0]?.join, start:words[0]?.start, end:words.at(-1)?.end};
+}
+
+function identify_speakers(diarizer, samples, duration, report=progress){
+  // Sherpa finds speech across the recording before the first progress event.
+  const status = detail=>report('Identifying speakers '+detail, false, 0, duration);
+  status('0% (finding speech)');
+  let lastPercent;
+  return diarizer(samples, (done, total)=>{
+    if (!total){
+      status('(progress unavailable)');
+      return 0;
     }
-    return piece;
-  };
+    const percent = Math.floor(100*done/total);
+    if (percent!=lastPercent){
+      status(percent+'%');
+      lastPercent = percent;
+    }
+    return 0;
+  });
 }
 
 // The same TinyLID, Silero VAD, TinyASR and paragraph models as the web app.
-async function recognizer({speakers, engine, threads, beam}, workers){
+async function recognizer({speakers, engine, threads, beam, ann}, workers){
   const diarizer = speakers && speaker_model(speakers);
+  if (speakers && !diarizer)
+    throw Error('Run ./setup-speakers.sh first or pass --no-speakers');
   const dir = path.join(__dirname, 'models');
   const models = new Map();
   for (let name of fs.readdirSync(dir)){
@@ -261,46 +244,54 @@ async function recognizer({speakers, engine, threads, beam}, workers){
   const candidates = Buffer.from([...models.keys()].join(',')+'\0');
   const capacity = 60*rate*4, pcm = Buffer.alloc(capacity);
   let loaded;
-  return async function transcribe(file, write){
+  return async function transcribe(file, write, start){
     let lang, used = 0, total = 0, skipped = 0, duration, last;
-    let format_words;
+    const metadata = {file:path.basename(file), engine:'tinyasr', backend:engine,
+      beam, threads, annotated:!!ann, diarization:diarizer ? 'sherpa-onnx' : null,
+      requestedSpeakers:speakers, language:null};
+    let result;
+    function begin(){
+      return transcript(metadata, segments, write, write==stdout && workerData?.terminal,
+        write!=stdout);
+    }
     function report(){
       const pos = skipped+api.position();
       if (pos==last)
         return;
       last = pos;
-      let msg = 'Transcribing ('+lang+')  '+time(pos);
+      let msg = 'Transcribing ('+lang+')';
       if (duration)
-        msg += ' / '+time(duration)+'  '+Math.min(99, Math.floor(100*pos/duration))+'%';
-      progress(msg);
+        msg += '  '+Math.min(99, Math.floor(100*pos/duration))+'%';
+      progress(msg, false, pos, duration);
     }
     function drain(){
       let json;
       while (json = api.next()){
         report();
-        const piece = format_words(JSON.parse(json));
-        if (piece)
-          write(piece);
+        result.add(word_window(JSON.parse(json), skipped));
       }
     }
     function push(){
       // Detect on the first minute containing speech. Skip leading silence.
       if (!lang){
-        progress('Detecting language at '+time(skipped)+
-          (duration ? ' / '+time(duration) : ''));
-        const detected = api.detect(pcm.subarray(0, used), candidates);
+        progress('Detecting language', false, skipped, duration);
+        const detection = api.detect(pcm.subarray(0, used), candidates);
+        // Accept a native module built before the probability field was added.
+        const detected = typeof detection=='string' ? detection : detection.language;
         if (detected){
           const name = models.get(detected.split('-')[0]);
           if (loaded!=name){
-            progress('Language '+detected+'  Loading '+name);
+            progress('Language '+detected+'  Loading '+name, false, skipped, duration);
             loaded = undefined;
             api.load(load(name), vad, para);
             loaded = name;
           }
           api.start(detected, beam);
           lang = detected;
-          format_words = word_formatter(segments, lang, skipped,
-            write==stdout && workerData?.terminal);
+          Object.assign(metadata, {language:lang, languageSource:'detected',
+            languageProbability:detection.probability,
+            model:name, skippedSeconds:skipped});
+          result = begin();
           report();
         } else
           skipped += used/(4*rate);
@@ -321,9 +312,8 @@ async function recognizer({speakers, engine, threads, beam}, workers){
       if (diarizer){
         const bytes = await recording(chunks);
         duration = bytes.length/(4*rate);
-        progress('Identifying '+speakers+' speakers  '+time(duration));
-        segments = diarizer.process(new Float32Array(bytes.buffer,
-          bytes.byteOffset, bytes.length/4));
+        const samples = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length/4);
+        segments = await identify_speakers(diarizer, samples, duration);
         chunks = [bytes];
       }
       for await (let bytes of chunks){
@@ -351,7 +341,9 @@ async function recognizer({speakers, engine, threads, beam}, workers){
         api.finish();
         drain();
       }
-      write('\n');
+      result ||= begin();
+      return {...result.data, duration:total/(4*rate), samples:total/4,
+        elapsedSeconds:(performance.now()-start)/1000};
     } finally {
       if (lang)
         api.close();
@@ -360,7 +352,8 @@ async function recognizer({speakers, engine, threads, beam}, workers){
 }
 
 function options(args){
-  let speakers = 0, threads = 1, beam = 4, engine = 'wasm';
+  let speakers = 2, threads, beam = 4, engine = 'native';
+  let ann, json = false;
   while (args[0]?.startsWith('--') && args[0]!='--help'){
     const arg = args.shift();
     if (arg=='--')
@@ -368,6 +361,12 @@ function options(args){
     const count = speaker_count(arg);
     if (count)
       speakers = count;
+    else if (arg=='--no-speakers')
+      speakers = 0;
+    else if (arg=='--json')
+      json = true;
+    else if (arg=='--ann' || arg=='--no-ann')
+      ann = arg=='--ann';
     else if (/^--engine=(native|wasm|relaxed)$/.test(arg))
       engine = arg.split('=')[1];
     else if (/^--threads=\d+$/.test(arg) && +arg.slice(10)>=1 && +arg.slice(10)<=128)
@@ -377,7 +376,8 @@ function options(args){
     else
       throw Error('Invalid option '+arg+' (see --help)');
   }
-  return {speakers, engine, threads, beam};
+  threads ??= engine=='native' ? 2 : 1;
+  return {speakers, engine, threads, beam, ann, json};
 }
 
 async function main(args){
@@ -387,58 +387,58 @@ async function main(args){
     console.error('Usage: tinyasr.js [options] FILE [OUTPUT]\n'+
       '       tinyasr.js [options] DIR/ [OUTPUT_DIR/]\n'+
       'Options: --engine=wasm|relaxed|native --threads=N --beam=1|4\n'+
-      'Run cli/build-native.sh once for --engine=native.\n'+
-      'Use --speakers for two people, --speakers=3 for three, etc.\n'+
-      'Run setup-speakers.sh once before using --speakers.');
+      'Defaults: --engine=native --threads=2 --beam=4\n'+
+      'Run ./cli/build-native.sh once or use --engine=wasm.\n'+
+      'Default --speakers=2. Use --speakers=N or --no-speakers.\n'+
+      '--ann timestamps sentences. --json replays transcripts. --no-ann removes timestamps.\n'+
+      'Run ./setup-speakers.sh once to install speaker models.');
     process.exitCode = input=='--help' || input=='-h' ? 0 : 1;
     return;
   }
-  const batch = input.endsWith('/');
-  if (output && output.endsWith('/')!=batch)
-    throw Error('Use FILE [OUTPUT] or DIR/ [OUTPUT_DIR/]');
-  if (!batch && fs.statSync(input).isDirectory())
-    throw Error('Append / to the input directory');
-  if (batch && output && !fs.statSync(output).isDirectory())
-    throw Error('Output must be an existing directory');
-  const files = batch ? fs.readdirSync(input, {withFileTypes: true})
-    .filter(d=>d.isFile() && audio.has(path.extname(d.name).slice(1).toLowerCase()))
-    .map(d=>path.join(input, d.name)) : [input];
+  const files = jobs({...config, input, output}, ext=>audio.has(ext.slice(1)));
   if (!files.length)
     return;
   const workers = [];
   try {
-    progress('Loading TinyASR ('+config.engine+', '+config.threads+' threads, beam '+config.beam+')');
-    const transcribe = await recognizer(config, workers);
-    await process_files(transcribe, files, batch, input, output);
+    await process_files(files, config, workers);
   } finally {
     await Promise.all(workers.map(w=>w.terminate()));
   }
 }
 
-async function process_files(transcribe, files, batch, input, output){
-  for (const [i, file] of files.entries()){
+async function process_files(files, config, workers){
+  let transcribe;
+  for (const [i, job] of files.entries()){
+    const {file, dest} = job;
+    prefix = '['+(i+1)+'/'+files.length+'] '+path.basename(file)+'  ';
+    const started = performance.now();
+    if (dest && fs.existsSync(dest)){
+      progress('already done', true, null);
+      continue;
+    }
+    if (!config.json && !transcribe){
+      progress('Loading TinyASR ('+config.engine+', '+config.threads+' threads, beam '+config.beam+')');
+      transcribe = await recognizer(config, workers);
+    }
     try {
-      progress('['+(i+1)+'/'+files.length+'] '+path.basename(file)+'  Decoding audio');
-      const dest = batch ? path.join(output || input, path.basename(file)+'.txt') : output;
-      if (dest && fs.existsSync(dest)){
-        const a = fs.statSync(file), b = fs.statSync(dest);
-        if (a.dev==b.dev && a.ino==b.ino)
-          throw Error('Input and output are the same file');
-      }
+      progress(config.json ? 'Replaying' : 'Decoding audio');
       const pieces = [];
-      await transcribe(file, dest ? text=>pieces.push(text) : stdout);
+      const write = dest ? text=>pieces.push(text) : stdout;
+      const data = config.json ? replay(file, config, write) : await transcribe(file, write, started);
       if (dest)
-        fs.writeFileSync(dest, pieces.join(''));
-      progress('100%  Done  '+(dest || path.basename(file)), true);
+        saveOutput(job, pieces, data);
+      else
+        stdout('\n');
+      progress(config.json ? 'Replayed' : completed(data), true, data.duration);
     } catch(e){
-      progress(file+': '+e.message, true);
+      progress(e.message, true);
       process.exitCode = 1;
     }
   }
 }
 
 if (require.main!=module)
-  module.exports = {speaker_count, word_formatter, options};
+  module.exports = {speaker_count, word_window, options, progress_line, completed, identify_speakers};
 else if (isMainThread && process.stderr.isTTY)
   run_terminal();
 else {

@@ -1,6 +1,17 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {speaker_count, word_formatter} = require('../tinyasr.js');
+const {speaker_count, word_window} = require('../tinyasr.js');
+
+const {transcript} = require('../cli/transcript.mjs');
+function word_formatter(turns, language, skipped=0, interactive=false){
+  let text;
+  const result = transcript({language}, turns, s=>text=s, interactive);
+  return raw=>{
+    text = '';
+    result.add(word_window(raw, skipped));
+    return text;
+  };
+}
 
 const word = (text, start, end=start+0.2)=>({text, start, end});
 const turns = [
@@ -74,4 +85,26 @@ test('ordinary transcription preserves joined words, line breaks and spacing', (
   const format = word_formatter();
   assert.equal(format([{text: 'a'}, {text: 'b', join: true}]), 'ab');
   assert.equal(format([{text: 'c'}, {text: '\n\n'}, {text: 'd'}]), ' c\n\nd');
+});
+
+test('annotated Hebrew retains raw words and absolute times', ()=>{
+  let text;
+  const result = transcript({language:'he', annotated:true}, [
+    {speaker:5, start:60, end:63}, {speaker:0, start:63, end:66},
+  ], s=>text=s);
+  const raw = [word('שלום.', 0), word('מה', 1), word('שלומך?', 2), word('טוב.', 4)];
+  result.add(word_window(raw, 60));
+  assert.equal(text, '[01:00] א: שלום.\n[01:01] א: מה שלומך?\n[01:04] ב: טוב.');
+  assert.deepEqual(result.data.windows[0].raw, raw);
+  assert.deepEqual(result.data.segments.flatMap(s=>s.words.map(w=>[w.start,w.speaker])),
+    [[60,1],[61,1],[62,1],[64,2]]);
+});
+
+test('a second voice heard only in overlap need not own any words', ()=>{
+  const result = transcript({language:'en'}, [
+    {speaker:4, start:0, end:5}, {speaker:3, start:1, end:2},
+  ], ()=>{});
+  result.add(word_window([word('one', 0), word('two', 1), word('three', 3)], 0));
+  assert.equal(result.data.speakerCount, 2);
+  assert.deepEqual(result.data.wordSpeakers, [1]);
 });
