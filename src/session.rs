@@ -495,6 +495,10 @@ impl<'m> Session<'m> {
         self.freeze(self.open.len(), self.pos - FR, 0);
     }
 
+    fn eou_window(&self) -> i64 {
+        if self.opt.low_cpu { 10 * SR } else { 30 * SR }
+    }
+
     /// End of audio with the last sentence open: if it ends with no mark or a plain full stop, the end-of-turn head
     /// (on the turn with at least 0.24 s of silence after it, as it hears a pause) decides: the speaker had finished,
     /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
@@ -504,7 +508,7 @@ impl<'m> Session<'m> {
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
         }
-        let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
+        let eou_win = self.eou_window();
         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
         let mut turn = self.audio(from, self.pos).to_vec();
         turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
@@ -557,7 +561,7 @@ impl<'m> Session<'m> {
             let q = self.quiet + 1;
             self.quiet = q; // end_sentence reads where the pause began
             let head = self.m.asr.has_head();
-            let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
+            let eou_win = self.eou_window();
             if head && !self.opt.low_cpu && q == 6 {
                 let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
                 if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
@@ -600,6 +604,13 @@ impl<'m> Session<'m> {
         }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
         self.vf.push(voiced);
+        // Before the first utterance and between turns there is no sentence to freeze and trim.
+        // Keep the entire end-of-turn window for when speech resumes. Advance in batches so we
+        // don't shift the audio buffer on every silent frame.
+        if !self.spoke && self.open.is_empty() && self.pos - self.open0 >= self.eou_window() + CTX {
+            self.open0 = self.pos - self.eou_window();
+            self.trim();
+        }
         if voiced {
             self.full_dirty = true;
         }
@@ -688,6 +699,27 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    /// Run with TINYASR_MODEL and TINYASR_VAD pointing to the uncompressed English and Silero models.
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore = "requires model files"]
+    fn idle_audio_is_bounded() {
+        let m = Models::load_file(std::env::var("TINYASR_MODEL").unwrap(), std::env::var("TINYASR_VAD").unwrap()).unwrap();
+        for (low_cpu, window) in [(false, 30 * SR), (true, 10 * SR)] {
+            let opt = Options { low_cpu, ..Default::default() };
+            let mut s = Session::new(&m, "en", opt).unwrap();
+            let silence = [0.0; 1600];
+            for _ in 0..900 {
+                s.push(&silence);
+            }
+            assert_eq!(s.pos, 90 * SR);
+            assert_eq!(s.aud0 + s.aud.len() as i64, s.pos);
+            assert_eq!(s.vf.len() * FR as usize, s.aud.len());
+            assert!(s.aud.len() as i64 >= window);
+            assert!(s.aud.len() as i64 <= window + 2 * CTX, "{} samples retained", s.aud.len());
+        }
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
