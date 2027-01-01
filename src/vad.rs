@@ -52,6 +52,46 @@ impl Default for VadState {
     }
 }
 
+/// The speech flags of the live session and of file transcription, from Silero's probabilities: hysteresis per chunk
+/// (speech from p > `vad_on` until p <= `vad_off`), and per 40 ms frame a hangover that keeps the frame's segment
+/// flag on for `hangover` frames after the hysteresis turns off (breaths inside a turn do not cut it into pieces; 0:
+/// none). It only looks back, so live and file recognition flag the same audio the same way. The hysteresis runs on
+/// its own state: the hangover lengthens segments, it does not make speech easier to start again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpeechGate {
+    on: bool,
+    hang: usize,
+}
+
+/// One 40 ms frame's flags. `raw`: the thresholds' verdict, for timing (word start / end times). `held`: `raw` or
+/// within the hangover after it, for segmenting (silence compression, pauses, sentence ends, end-of-turn checks).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Voiced {
+    pub raw: bool,
+    pub held: bool,
+}
+
+impl SpeechGate {
+    /// One Silero chunk's speech probability.
+    pub(crate) fn chunk(&mut self, p: f32, vad_on: f32, vad_off: f32) {
+        self.on = p > vad_on || (self.on && p > vad_off);
+    }
+
+    /// The flags of the frame that ends now (after its chunks were given to [`Self::chunk`]).
+    pub(crate) fn frame(&mut self, hangover: usize) -> Voiced {
+        let held = if self.on {
+            self.hang = hangover;
+            true
+        } else if self.hang > 0 {
+            self.hang -= 1;
+            true
+        } else {
+            false
+        };
+        Voiced { raw: self.on, held }
+    }
+}
+
 impl Vad {
     #[cold]
     pub fn from_onnx(b: &[u8]) -> Result<Vad, &'static str> {
@@ -148,4 +188,65 @@ pub fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: us
         }
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpeechGate;
+    use alloc::vec::Vec;
+
+    /// (raw, held) flags of frames with one chunk each, probabilities `ps`, thresholds 0.5 / 0.35.
+    fn both(ps: &[f32], hangover: usize) -> (Vec<bool>, Vec<bool>) {
+        let mut g = SpeechGate::default();
+        ps.iter()
+            .map(|&p| {
+                g.chunk(p, 0.5, 0.35);
+                let v = g.frame(hangover);
+                (v.raw, v.held)
+            })
+            .unzip()
+    }
+
+    fn flags(ps: &[f32], hangover: usize) -> Vec<bool> {
+        both(ps, hangover).1
+    }
+
+    #[test]
+    fn hysteresis_without_hangover_is_unchanged() {
+        let ps = [0.1, 0.6, 0.4, 0.36, 0.3, 0.45, 0.6, 0.2];
+        let mut on = false;
+        let old: Vec<bool> = ps
+            .iter()
+            .map(|&p| {
+                on = p > 0.5 || (on && p > 0.35);
+                on
+            })
+            .collect();
+        assert_eq!(both(&ps, 0), (old.clone(), old));
+    }
+
+    #[test]
+    fn raw_flags_ignore_the_hangover() {
+        let ps = [0.9, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1];
+        let (raw, held) = both(&ps, 2);
+        assert_eq!(raw, both(&ps, 0).0);
+        assert_eq!(raw, [true, false, false, true, false, false, false]);
+        assert_eq!(held, [true, true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn hangover_holds_speech_for_n_frames() {
+        let ps = [0.9, 0.1, 0.1, 0.1, 0.1, 0.1];
+        assert_eq!(flags(&ps, 2), [true, true, true, false, false, false]);
+        // a short gap is bridged, and the count starts again after the speech that follows it
+        let ps = [0.9, 0.1, 0.9, 0.1, 0.1, 0.1, 0.1];
+        assert_eq!(flags(&ps, 2), [true, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn hangover_does_not_restart_speech_below_vad_on() {
+        // 0.45 is above vad_off but below vad_on: speech held only by the hangover must not resume on it
+        let ps = [0.9, 0.1, 0.45, 0.45, 0.45];
+        assert_eq!(flags(&ps, 1), [true, true, false, false, false]);
+    }
 }
