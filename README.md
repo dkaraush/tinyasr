@@ -69,6 +69,7 @@ cargo build --release --features c-api
     <tr><td align="right">29.8 MiB</td><td>Arabic</td><td align="right"><b>5.0 / 2.0</b></td><td align="right">—</td><td align="right">—</td><td align="right">19.1 / 6.9</td><td align="right"><b>6.2 / 1.8</b></td><td align="right">—</td><td align="right">—</td><td align="right">24.6 / 9.3</td></tr>
     <tr><td rowspan="2" align="right">30.8 MiB</td><td>French</td><td align="right">8.8 / 3.0</td><td align="right">19.2 / 8.7</td><td align="right"><b>7.1 / 2.5</b></td><td align="right">16.3 / 6.4</td><td align="right">13.6 / 5.0</td><td align="right">24.4 / 12.1</td><td align="right"><b>10.8 / 4.2</b></td><td align="right">20.4 / 9.6</td></tr>
     <tr><td>German</td><td align="right">7.7 / 2.1</td><td align="right">13.6 / 4.5</td><td align="right"><b>6.8 / 2.2</b></td><td align="right">13.7 / 4.1</td><td align="right">9.4 / 2.9</td><td align="right">15.9 / 6.7</td><td align="right"><b>7.5 / 2.2</b></td><td align="right">16.2 / 6.1</td></tr>
+    <tr><td align="right">30.4 MiB</td><td><a href="#nepali-model">Nepali</a></td><td align="right"><b>24.8 / 8.3</b></td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td><td align="right">—</td></tr>
     <tr><td align="right">34.2 MiB</td><td>Bengali</td><td align="right"><b>14.4 / 4.6</b></td><td align="right">—</td><td align="right">71.4 / 19.8</td><td align="right">—</td><td align="right"><b>9.9 / 2.6</b></td><td align="right">—</td><td align="right">69.3 / 19.1</td><td align="right">—</td></tr>
     <tr><td rowspan="2" align="right">29.9 MiB</td><td>Indonesian</td><td align="right"><b>5.9 / 1.9</b></td><td align="right">10.2 / 4.4</td><td align="right">—</td><td align="right">7.5 / 4.0</td><td align="right"><b>6.3 / 2.3</b></td><td align="right">9.9 / 4.9</td><td align="right">—</td><td align="right">8.2 / 4.0</td></tr>
     <tr><td>Malay</td><td align="right"><b>8.5 / 2.5</b></td><td align="right">—</td><td align="right">—</td><td align="right">13.7 / 5.4</td><td align="right"><b>4.9 / 1.4</b></td><td align="right">—</td><td align="right">—</td><td align="right">5.2 / 1.6</td></tr>
@@ -149,3 +150,6 @@ Models were trained primarily on [YODAS v3](https://huggingface.co/datasets/espn
 
 <a id="uzbek-kotib"></a>
 - The Uzbek model was trained in collaboration with [kotib.ai](https://kotib.ai/), which contributed to dataset collection and benchmarking.
+
+<a id="nepali-model"></a>
+- The Nepali model (`models/ne.tzf.gz`, 30.4 MiB) was adapted from `hi-mr-ur` and fine-tuned on OpenSLR 43 & 54, Mozilla Common Voice 28, and Google FLEURS (`ne_np`). Evaluated on the 635-clip FLEURS Nepali test split: 24.81% WER / 8.31% CER (streaming) and 24.88% WER / 8.36% CER (file beam 4).
