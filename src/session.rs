@@ -395,14 +395,7 @@ impl<'m> Session<'m> {
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open = Vec::new();
-        for w in all {
-            if keep_open_word(&w, o0, &self.last_frozen) {
-                open.push(w);
-            } else {
-                open.extend(since(vec![w], o0));
-            }
-        }
+        let mut open = open_words(all, o0, &self.last_frozen, self.ctx_len == SR);
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
@@ -747,6 +740,34 @@ fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)]) -> bool {
         || (w.t >= cut - CUT_SKEW && !last_frozen.iter().any(|(_, f)| *f == norm(&w.w)))
 }
 
+fn open_words(all: Vec<W>, cut: f64, last_frozen: &[(f64, String)], sentence_cut: bool) -> Vec<W> {
+    // A midpoint cut may fall inside a phrase that the previous pass missed.
+    // Extend the overlap back from a word we already keep just before the cut,
+    // stopping at a pause or the frozen sentence. Forced cuts keep their usual overlap.
+    let first = all.partition_point(|w| w.t < cut - CUT_SKEW);
+    let mut start = first;
+    if sentence_cut && all.get(first).is_some_and(|w| w.t < cut && keep_open_word(w, cut, last_frozen)) {
+        while start > 0 {
+            let w = &all[start - 1];
+            let gap = ((all[start].t - w.tw) * SR as f64 / FR as f64).round() as i64;
+            if gap > PAUSE || !last_frozen.last().is_some_and(|(te, _)| w.t > *te)
+                || last_frozen.iter().any(|(_, f)| *f == norm(&w.w))
+            {
+                break;
+            }
+            start -= 1;
+        }
+    }
+    let mut open = Vec::new();
+    for (i, w) in all.into_iter().enumerate() {
+        if (start..first).contains(&i) || keep_open_word(&w, cut, last_frozen) {
+            open.push(w);
+        } else {
+            open.extend(since(vec![w], cut));
+        }
+    }
+    open
+}
 
 #[cfg(test)]
 mod tests {
@@ -840,6 +861,7 @@ mod tests {
             w: w.into(),
             t,
             te: t,
+            tw: t,
             ..W::default()
         }
     }
@@ -856,5 +878,48 @@ mod tests {
     fn does_not_reintroduce_recent_frozen_word() {
         let frozen = vec![(5.0, norm("Am"))];
         assert!(!keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
+    }
+
+    #[test]
+    fn sentence_cut_inside_a_phrase() {
+        // The pass that froze "start?" saw "It" at 5.60. Its midpoint cut at
+        // 4.96 falls inside "Thanks for coming" on the next pass.
+        let frozen = [(4.32, norm("start?"))];
+        let words = vec![
+            sample_word("start?", 4.00),
+            W { tw: 4.64, te: 4.64, ..sample_word("Thanks", 4.48) },
+            sample_word("for", 4.80),
+            sample_word("coming,", 5.08),
+        ];
+        let text = |cut| open_words(words.clone(), 4.94, &frozen, cut).into_iter().map(|w| w.w).collect::<Vec<_>>();
+        assert_eq!(text(true), ["Thanks", "for", "coming,"]);
+        assert_eq!(text(false), ["for", "coming,"]);
+    }
+
+    #[test]
+    fn sentence_cut_keeps_connected_words_back_to_the_frozen_boundary() {
+        let frozen = [(2.80, norm("tri."))];
+        let ws = vec![
+            sample_word("old", 2.80),
+            sample_word("Vous", 2.88),
+            sample_word("me", 3.04),
+            sample_word("direz", 3.16),
+        ];
+        let kept = open_words(ws, 3.34, &frozen, true);
+        assert_eq!(kept.iter().map(|w| w.w.as_str()).collect::<Vec<_>>(), ["Vous", "me", "direz"]);
+    }
+
+    #[test]
+    fn sentence_cut_does_not_reopen_old_or_isolated_words() {
+        let frozen = [(4.32, norm("start?"))];
+        let check = |word, t, next, t1| {
+            let ws = vec![sample_word(word, t), sample_word(next, t1)];
+            open_words(ws, 4.94, &frozen, true).into_iter().map(|w| w.w).collect::<Vec<_>>()
+        };
+        assert_eq!(check("Start.", 4.60, "for", 4.80), ["for"]);
+        assert_eq!(check("old", 4.32, "for", 4.80), ["for"]);
+        assert_eq!(check("old", 4.40, "for", 4.80), ["for"]);
+        assert_eq!(check("old", 4.68, "start", 4.80), Vec::<String>::new());
+        assert_eq!(check("old", 4.68, "new", 4.96), ["new"]);
     }
 }
