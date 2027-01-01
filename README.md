@@ -31,6 +31,15 @@ cargo build --release --features c-api
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
 ```
 
+The x86-64 SIMD level is picked at run time, so one build runs on any x86-64 CPU. To leave every AVX-512 instruction out of the binary (for a build that must pass a CPU-baseline check), turn off the default `avx512` feature; AVX-VNNI, AVX2 and AVX stay:
+
+```bash
+cargo build --release --no-default-features --features std,c-api
+# Cargo.toml: tinyasr = { version = "...", default-features = false, features = ["std"] }
+```
+
+If any crate in the dependency graph enables tinyasr's default features, Cargo turns `avx512` back on: `cargo tree -e features -i tinyasr` shows who does.
+
 ### Models
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
