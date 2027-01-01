@@ -486,6 +486,15 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
     s.s.set_context(&sources, score);
 }
 
+/// Keep a live session's open text in one piece while `on` (see [`Session::set_hold`]); `beam` 0: the session's own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_set_hold(s: *mut CSession, on: i32, beam: u32) {
+    // SAFETY: s is null or came from tinyasr_session_new.
+    if let Some(s) = unsafe { s.as_mut() } {
+        s.s.set_hold(on != 0, beam as usize);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     if !s.is_null() {

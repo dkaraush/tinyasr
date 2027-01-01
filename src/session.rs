@@ -100,6 +100,7 @@ pub struct Session<'m> {
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
+    hold: Option<usize>, // the open text is not cut (`set_hold`); least beam width of its re-decodes
 }
 
 impl<'m> Session<'m> {
@@ -152,6 +153,7 @@ impl<'m> Session<'m> {
             last_frozen: Vec::new(),
             committed: Vec::new(),
             ctx_graph: None,
+            hold: None,
         })
     }
 
@@ -172,6 +174,15 @@ impl<'m> Session<'m> {
             return;
         }
         self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+    }
+
+    /// While on, the open text stays one piece: it is not frozen at an end of utterance, a silence or a sentence end, and
+    /// every re-decode hears all of it (until it passes 20 s: then it is cut as usual). For what is said with pauses but
+    /// is one thing, such as a dictated phone number: a cut inside it can repeat or drop the digit at the seam. Turn it
+    /// on when a number is expected or digits appear in the open text, and off after it: re-decodes take longer.
+    /// `beam`: the least beam width of the re-decodes meanwhile (0: [`Options::beam`]).
+    pub fn set_hold(&mut self, on: bool, beam: usize) {
+        self.hold = on.then_some(beam);
     }
 
     /// The session's language: the model's own code for the one given.
@@ -375,6 +386,7 @@ impl<'m> Session<'m> {
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
+        let beam = beam.max(self.hold.unwrap_or(0));
         let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
         let secs = match (t0, self.now()) {
             (Some(a), Some(b)) => b - a,
@@ -462,6 +474,9 @@ impl<'m> Session<'m> {
         let words = ws.len();
         if all {
             self.freeze(ws.len(), self.pos, 0);
+            return;
+        }
+        if self.hold.is_some() && self.dec_len <= CAP {
             return;
         }
         let at = |j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
@@ -574,7 +589,7 @@ impl<'m> Session<'m> {
             self.spoke = true;
             self.eou = false;
             self.unfinished = false;
-        } else if self.spoke {
+        } else if self.spoke && self.hold.is_none() {
             let q = self.quiet + 1;
             self.quiet = q; // end_sentence reads where the pause began
             let head = self.m.asr.has_head();
@@ -614,7 +629,8 @@ impl<'m> Session<'m> {
                 if end {
                     self.end_sentence();
                 }
-            } else if q == if head { 75 } else { 40 } {
+            } else if q >= if head { 75 } else { 40 } {
+                // (past it: a hold was turned off later in the silence)
                 self.end_sentence();
             }
             self.quiet = q - 1;
