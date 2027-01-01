@@ -9,7 +9,6 @@
 //! session: to change it, start another one.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::Token;
@@ -43,6 +42,23 @@ const SURE: f64 = 1.5;
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
+
+/// Borrow complete input frames directly. Only a frame spanning two pushes needs buffering.
+fn feed_frames(pending: &mut Vec<f32>, mut x: &[f32], mut emit: impl FnMut(&[f32])) {
+    if !pending.is_empty() {
+        let n = (FR as usize - pending.len()).min(x.len());
+        pending.extend_from_slice(&x[..n]);
+        if pending.len() < FR as usize {
+            return;
+        }
+        emit(pending);
+        pending.clear();
+        x = &x[n..];
+    }
+    let frames = x.chunks_exact(FR as usize);
+    pending.extend_from_slice(frames.remainder());
+    frames.for_each(emit);
+}
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -104,7 +120,7 @@ impl<'m> Session<'m> {
             lang,
             stream: m.asr.stream(lang),
             stoks: Vec::new(),
-            pending: Vec::new(),
+            pending: Vec::with_capacity(FR as usize),
             aud: Vec::new(),
             vf: Vec::new(),
             last_end: 0.0,
@@ -177,12 +193,9 @@ impl<'m> Session<'m> {
         if self.finished {
             return Vec::new();
         }
-        self.pending.extend_from_slice(x);
-        let n = self.pending.len() / FR as usize * FR as usize;
-        let frames: Vec<f32> = self.pending.drain(..n).collect();
-        for f in frames.chunks_exact(FR as usize) {
-            self.frame(f);
-        }
+        let mut pending = core::mem::take(&mut self.pending);
+        feed_frames(&mut pending, x, |f| self.frame(f));
+        self.pending = pending;
         core::mem::take(&mut self.ev)
     }
 
@@ -521,9 +534,9 @@ impl<'m> Session<'m> {
 
     /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
     fn frame(&mut self, fr: &[f32]) {
-        let mut f = vec![0.0; FR as usize];
-        f[..fr.len()].copy_from_slice(fr);
-        self.aud.extend_from_slice(&f);
+        let start = self.aud.len();
+        self.aud.extend_from_slice(fr);
+        self.aud.resize(start + FR as usize, 0.0);
         self.pos += FR;
         if !self.skip_stream {
             let t0 = self.now();
@@ -542,7 +555,7 @@ impl<'m> Session<'m> {
         }
         // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
         let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
-        self.vbuf.extend_from_slice(&f);
+        self.vbuf.extend_from_slice(&self.aud[start..]);
         while self.vbuf.len() >= CHUNK {
             let p = self.m.vad.chunk(&mut self.vst, &self.vbuf[..CHUNK]);
             self.vbuf.drain(..CHUNK);
@@ -700,6 +713,26 @@ mod tests {
     use super::*;
     use crate::model::LangInfo;
 
+    #[test]
+    fn input_frames_preserve_samples_across_pushes() {
+        let n = FR as usize;
+        let samples: Vec<f32> = (0..5 * n + 17).map(|i| i as f32).collect();
+        for size in [1, n - 1, n, n + 1, 1600, samples.len()] {
+            let mut pending = Vec::with_capacity(n);
+            let mut out = Vec::new();
+            for chunk in samples.chunks(size) {
+                feed_frames(&mut pending, chunk, |frame| {
+                    assert_eq!(frame.len(), n);
+                    out.extend_from_slice(frame);
+                });
+                feed_frames(&mut pending, &[], |_| panic!("empty push emitted a frame"));
+                assert!(pending.len() < n);
+            }
+            assert_eq!(out, samples[..5 * n]);
+            assert_eq!(pending, samples[5 * n..]);
+        }
+    }
+
     /// Run with TINYASR_MODEL and TINYASR_VAD pointing to the uncompressed English and Silero models.
     #[cfg(feature = "std")]
     #[test]
@@ -710,9 +743,14 @@ mod tests {
             let opt = Options { low_cpu, ..Default::default() };
             let mut s = Session::new(&m, "en", opt).unwrap();
             let silence = [0.0; 1600];
-            for _ in 0..900 {
-                s.push(&silence);
+            if low_cpu {
+                s.push(&vec![0.0; 90 * SR as usize]);
+            } else {
+                for _ in 0..900 {
+                    s.push(&silence);
+                }
             }
+            assert!(s.pending.capacity() <= FR as usize, "{} samples reserved", s.pending.capacity());
             assert_eq!(s.pos, 90 * SR);
             assert_eq!(s.aud0 + s.aud.len() as i64, s.pos);
             assert_eq!(s.vf.len() * FR as usize, s.aud.len());
