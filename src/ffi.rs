@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 
-use crate::{Event, Files, Models, Options, Session, Transcription, Word};
+use crate::{Event, Files, Models, Options, Session, Transcription, VadState, Word};
 
 pub struct CSession {
     m: &'static Models,
@@ -387,6 +387,33 @@ pub unsafe extern "C" fn tinyasr_chunk_ms(m: *const Models) -> u32 {
     unsafe { m.as_ref() }.map_or(0, |m| m.chunk_ms())
 }
 
+/// A separate Silero state for one audio stream.
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_vad_new() -> *mut VadState {
+    Box::into_raw(Box::new(VadState::new()))
+}
+
+/// Speech probability for the next 32 ms, or -1 for a null argument or wrong frame size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_vad_chunk(m: *const Models, state: *mut VadState, pcm: *const f32, n: usize) -> f32 {
+    if pcm.is_null() || n != crate::vad::CHUNK {
+        return -1.0;
+    }
+    // SAFETY: m and state are null or live handles, state is exclusive and pcm points to n floats.
+    let (Some(m), Some(state)) = (unsafe { (m.as_ref(), state.as_mut()) }) else {
+        return -1.0;
+    };
+    m.vad.chunk(state, unsafe { samples(pcm, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_vad_free(state: *mut VadState) {
+    if !state.is_null() {
+        // SAFETY: state came from tinyasr_vad_new and is freed once.
+        drop(unsafe { Box::from_raw(state) });
+    }
+}
+
 /// How many languages the model has.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_lang_count(m: *const Models) -> u32 {
@@ -605,6 +632,41 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vad_accepts_null_handles() {
+        let state = tinyasr_vad_new();
+        let pcm = [0.0; crate::vad::CHUNK];
+        unsafe {
+            assert_eq!(tinyasr_vad_chunk(core::ptr::null(), state, pcm.as_ptr(), pcm.len()), -1.0);
+            tinyasr_vad_free(state);
+            tinyasr_vad_free(core::ptr::null_mut());
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn vad_streams_match_rust() {
+        let (Some(asr), Some(vad)) = (std::env::var_os("TINYASR_MODEL"), std::env::var_os("TINYASR_VAD")) else {
+            return;
+        };
+        let m = Models::load_file(asr, vad).unwrap();
+        let mut reference = VadState::new();
+        let (a, b) = (tinyasr_vad_new(), tinyasr_vad_new());
+        let pcm = [0.1; crate::vad::CHUNK];
+        let first = m.vad.chunk(&mut reference, &pcm);
+        let second = m.vad.chunk(&mut reference, &pcm);
+        unsafe {
+            assert_eq!(tinyasr_vad_chunk(&m, core::ptr::null_mut(), pcm.as_ptr(), pcm.len()), -1.0);
+            assert_eq!(tinyasr_vad_chunk(&m, a, pcm.as_ptr(), pcm.len()), first);
+            assert_eq!(tinyasr_vad_chunk(&m, a, pcm.as_ptr(), pcm.len() - 1), -1.0);
+            assert_eq!(tinyasr_vad_chunk(&m, a, core::ptr::null(), pcm.len()), -1.0);
+            assert_eq!(tinyasr_vad_chunk(&m, b, pcm.as_ptr(), pcm.len()), first);
+            assert_eq!(tinyasr_vad_chunk(&m, a, pcm.as_ptr(), pcm.len()), second);
+            tinyasr_vad_free(a);
+            tinyasr_vad_free(b);
+        }
+    }
 
     #[test]
     fn events_json_formats_floats_and_escapes() {

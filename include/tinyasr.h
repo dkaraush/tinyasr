@@ -16,7 +16,8 @@
  * Returned strings are UTF-8 JSON owned by the object, valid until its next call.
  * Model files are checked when loaded: a corrupted file, or one for another version, makes tinyasr_load return NULL
  * with the reason; it never crashes. Every function accepts NULL for its object and then does nothing: it returns
- * NULL (pointers), 0 (tinyasr_chunk_ms) or -1 (tinyasr_file_progress). So a failed load needs no special path. */
+ * NULL (pointers), 0 (tinyasr_chunk_ms) or -1 (tinyasr_file_progress, tinyasr_vad_chunk). So a failed load needs
+ * no special path. */
 #ifndef TINYASR_H
 #define TINYASR_H
 #include <stddef.h>
@@ -57,6 +58,15 @@ uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
  * own. A recognition takes ONE of them: don't join them into a list for tinyasr (that list is for tinylid_detect). Strings valid while the models are loaded; 0 / NULL for NULL or i out of range. */
 uint32_t tinyasr_lang_count(const tinyasr_models *m);
 const char *tinyasr_lang(const tinyasr_models *m, uint32_t i);
+
+/* Streaming voice activity detection using the Silero weights already in m. Use a fresh state for each audio
+ * stream. It is independent of any recognizer, so testing a frame does not feed it to a session or file.
+ * Pass consecutive frames of exactly 512 mono samples (32 ms at 16 kHz). Returns the speech probability [0, 1],
+ * or -1 for a NULL argument or the wrong frame length, leaving the state unchanged. */
+typedef struct tinyasr_vad_state tinyasr_vad_state;
+tinyasr_vad_state *tinyasr_vad_new(void);
+float tinyasr_vad_chunk(const tinyasr_models *m, tinyasr_vad_state *state, const float *pcm, size_t n);
+void tinyasr_vad_free(tinyasr_vad_state *state);
 
 /* Threads. By default every call runs on the thread that makes it. The bigger steps of a pass (matrix products,
  * attention heads, row blocks of a layer) can be split over more threads instead, with the same results to the bit for
