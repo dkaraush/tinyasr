@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, gemm_attn_qk, gemm_attn_wv, ln, map, sigmoid, sigmoid_inplace};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, gemm, gemm_attn_qk, gemm_attn_wv, sigmoid_inplace};
 use crate::model::{Data, R, SHAPE, Tensors};
 use crate::pool::{any, copy, give, zeros};
 
@@ -16,31 +16,14 @@ const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
 const C3: usize = 128; // channels out of conv.5 / into ConvNeXt
 const NUM_FREQS: usize = 64;
 
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
-}
-
 /// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
 fn swash(x: &mut [f32]) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
-    let x = {
-        let n = x.len() / 4 * 4;
-        crate::kernels::swash4(&mut x[..n]);
-        &mut x[n..]
-    };
-    map(x, |v| 0.25 * softplus(4.0 * v - 1.0) - 0.08 * v - 0.078_315_42);
+    crate::kernels::swash_inplace(x);
 }
 
 /// SiLU(x) = x * sigmoid(x), in place.
 fn silu(x: &mut [f32]) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
-    let x = {
-        let n = x.len() / 4 * 4;
-        crate::kernels::silu4(&mut x[..n]);
-        &mut x[n..]
-    };
-    map(x, |v| v * sigmoid(v));
+    crate::kernels::silu_inplace(x);
 }
 
 #[inline(always)]
@@ -306,9 +289,22 @@ impl ZapEmbed {
 
 // ---------------------------------------------------------------------------------------------- relpos basis
 
+/// Cached angular-frequency basis up to `MAX_T` lags (computed once, exact slice per `t`).
+#[cfg(feature = "std")]
+fn angular_freq_basis_cached(t: usize) -> Option<&'static [f32]> {
+    const MAX_T: usize = 1024;
+    if t == 0 || t > MAX_T {
+        return None;
+    }
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let tbl = TABLE.get_or_init(|| angular_freq_basis_compute(MAX_T));
+    let nf2 = 2 * NUM_FREQS;
+    Some(&tbl[(MAX_T - t) * nf2..(MAX_T + t - 1) * nf2])
+}
+
 /// Triangular angular-frequency basis for relative lags `-(t-1)..=(t-1)`.
 /// Returns row-major `(2*t - 1) x (2 * NUM_FREQS)` where each row is `[re[0..64], im[0..64]]`.
-fn angular_freq_basis(t: usize) -> Vec<f32> {
+fn angular_freq_basis_compute(t: usize) -> Vec<f32> {
     let low = 0.001f64;
     let lo = low.ln();
     let hi = (1.0 + low).ln();
@@ -423,29 +419,71 @@ impl ZapConv {
         give(xy);
         sigmoid_inplace(&mut y_gate);
 
-        // Causal depthwise conv1d + causal weighted mean, then multiply by y_gate
+        // Causal depthwise conv1d + causal weighted mean, then multiply by y_gate.
+        // Channels are independent, so parallelize across 64-channel blocks when multi-threaded.
         let mut h = any(t * d);
-        let mut cumsum = vec![0.0f32; d];
-        for i in 0..t {
-            let cur = &x_part[i * d..(i + 1) * d];
-            for c in 0..d {
-                cumsum[c] += cur[c];
-            }
-            let inv_n = 1.0 / (i + 1) as f32;
-            let dst = &mut h[i * d..(i + 1) * d];
-            // tap j in 0..k reads time (i + j - left_pad); valid when i + j >= left_pad
-            let j0 = left_pad.saturating_sub(i);
-            taps(
-                dst,
-                None,
-                (j0..k).map(|j| {
-                    let ti = i + j - left_pad;
-                    (&self.dw_w[j * d..(j + 1) * d], &x_part[ti * d..(ti + 1) * d])
-                }),
-            );
-            let yg = &y_gate[i * d..(i + 1) * d];
-            for c in 0..d {
-                dst[c] = (dst[c] + cumsum[c] * inv_n * self.wm_w[c]) * yg[c];
+        let cb: usize = 64;
+        let nblocks = d.div_ceil(cb);
+        let work = t * d * k * 2;
+        if nblocks > 1 && crate::par::threads() > 1 && work >= 65_536 {
+            struct OutPtr(*mut f32);
+            // SAFETY: each block `bi` writes strictly disjoint channel ranges `[bi*cb .. min(d, (bi+1)*cb)]`
+            // of every row `i in 0..t`, and `h` outlives the `par::map` call.
+            #[allow(unsafe_code)]
+            unsafe impl Sync for OutPtr {}
+            let hp = OutPtr(h.as_mut_ptr());
+            crate::par::map(nblocks, work.max(crate::par::MIN_WORK), |bi| {
+                let c0 = bi * cb;
+                let cw = (d - c0).min(cb);
+                let mut cumsum = [0.0f32; 64];
+                let wm = &self.wm_w[c0..c0 + cw];
+                for i in 0..t {
+                    let cur = &x_part[i * d + c0..i * d + c0 + cw];
+                    for c in 0..cw {
+                        cumsum[c] += cur[c];
+                    }
+                    let inv_n = 1.0 / (i + 1) as f32;
+                    let j0 = left_pad.saturating_sub(i);
+                    let hp = &hp;
+                    // SAFETY: disjoint channel slice for this block within `h` (`t * d` floats).
+                    #[allow(unsafe_code)]
+                    let dst = unsafe { core::slice::from_raw_parts_mut(hp.0.add(i * d + c0), cw) };
+                    taps(
+                        dst,
+                        None,
+                        (j0..k).map(|j| {
+                            let ti = i + j - left_pad;
+                            (&self.dw_w[j * d + c0..j * d + c0 + cw], &x_part[ti * d + c0..ti * d + c0 + cw])
+                        }),
+                    );
+                    let yg = &y_gate[i * d + c0..i * d + c0 + cw];
+                    for c in 0..cw {
+                        dst[c] = (dst[c] + cumsum[c] * inv_n * wm[c]) * yg[c];
+                    }
+                }
+            });
+        } else {
+            let mut cumsum = vec![0.0f32; d];
+            for i in 0..t {
+                let cur = &x_part[i * d..(i + 1) * d];
+                for c in 0..d {
+                    cumsum[c] += cur[c];
+                }
+                let inv_n = 1.0 / (i + 1) as f32;
+                let dst = &mut h[i * d..(i + 1) * d];
+                let j0 = left_pad.saturating_sub(i);
+                taps(
+                    dst,
+                    None,
+                    (j0..k).map(|j| {
+                        let ti = i + j - left_pad;
+                        (&self.dw_w[j * d..(j + 1) * d], &x_part[ti * d..(ti + 1) * d])
+                    }),
+                );
+                let yg = &y_gate[i * d..(i + 1) * d];
+                for c in 0..d {
+                    dst[c] = (dst[c] + cumsum[c] * inv_n * self.wm_w[c]) * yg[c];
+                }
             }
         }
         give(x_part);
@@ -706,8 +744,18 @@ impl ZapStack {
             src[i] *= isc;
         }
 
-        let basis = angular_freq_basis(t);
-        let basis_p = Packed::from_rows(&basis, 2 * t - 1, 2 * NUM_FREQS);
+        #[cfg(feature = "std")]
+        let basis_p = if let Some(b) = angular_freq_basis_cached(t) {
+            Packed::from_rows(b, 2 * t - 1, 2 * NUM_FREQS)
+        } else {
+            let basis = angular_freq_basis_compute(t);
+            Packed::from_rows(&basis, 2 * t - 1, 2 * NUM_FREQS)
+        };
+        #[cfg(not(feature = "std"))]
+        let basis_p = {
+            let basis = angular_freq_basis_compute(t);
+            Packed::from_rows(&basis, 2 * t - 1, 2 * NUM_FREQS)
+        };
         for (l, layer) in self.layers.iter().enumerate() {
             layer.forward(&mut src, t, dim, &basis_p, chunk_s, left_chunks);
             let rl = self.residual_scales[l + 1];
