@@ -68,7 +68,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use context::DEFAULT_CONTEXT_SCORE;
+pub use context::{DEFAULT_CONTEXT_SCORE, MAX_CONTEXT_PHRASES};
 pub use file::Transcription;
 pub use session::Session;
 pub use vad::{Vad, VadState};
