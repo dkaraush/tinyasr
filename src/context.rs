@@ -434,16 +434,25 @@ fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
 }
 
-/// Match the Persian vocabulary even when a hint was typed with an Arabic keyboard.
+/// Write a hint with the letters of the model's vocabulary: Persian, Urdu and Kurdish typed with an Arabic keyboard
+/// (ي ك for ی ک), Arabic script with vowel signs or stretched with tatweel, and Romanian with the old cedilla letters
+/// (ş ţ for ș ț). The models write none of these.
 fn normalize_hint<'a>(s: &'a str, lang: &str) -> Cow<'a, str> {
-    let is_fa = lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("fa"));
+    let base = lang.split(['-', '_']).next().unwrap_or("");
+    let is = |codes: &[&str]| codes.iter().any(|c| base.eq_ignore_ascii_case(c));
+    let (fa, ur_ku, ar, ro) = (is(&["fa"]), is(&["ur", "ku"]), is(&["ar"]), is(&["ro"]));
     let fold = |c| match c {
-        'ي' => Some('ی'),
-        'ك' => Some('ک'),
-        'ـ' | '\u{064b}'..='\u{0652}' => None,
+        'ي' if fa || ur_ku => Some('ی'),
+        'ى' if ur_ku => Some('ی'),
+        'ك' if fa || ur_ku => Some('ک'),
+        'ـ' | '\u{064b}'..='\u{0652}' if fa || ur_ku || ar => None,
+        'ş' if ro => Some('ș'),
+        'Ş' if ro => Some('Ș'),
+        'ţ' if ro => Some('ț'),
+        'Ţ' if ro => Some('Ț'),
         _ => Some(c),
     };
-    if is_fa && s.chars().any(|c| fold(c) != Some(c)) {
+    if s.chars().any(|c| fold(c) != Some(c)) {
         Cow::Owned(s.chars().filter_map(fold).collect())
     } else {
         Cow::Borrowed(s)
@@ -565,6 +574,18 @@ fn title_case(s: &str, dotted_i: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_use_the_letters_of_the_vocabulary() {
+        for (lang, typed, want) in [
+            ("fa", "كتابي", "کتابی"), ("ur", "كراچي", "کراچی"), ("ur", "مصطفى", "مصطفی"), ("ur", "مُحَمَّد", "محمد"),
+            ("ku-Sorani", "كوردي", "کوردی"), ("ar", "مُحَمَّد", "محمد"), ("ar-EG", "القـــاهرة", "القاهرة"),
+            ("ar", "مصطفى يكتب", "مصطفى يكتب"), ("ro", "Braşov Galaţi Ştefan Ţepeş", "Brașov Galați Ștefan Țepeș"),
+            ("tr", "Beşiktaş", "Beşiktaş"), ("ku-Kurmanji", "Şengal", "Şengal"),
+        ] {
+            assert_eq!(normalize_hint(typed, lang), want, "{lang}");
+        }
+    }
 
     #[test]
     fn aho_corasick_complete_and_partial_refund() {
