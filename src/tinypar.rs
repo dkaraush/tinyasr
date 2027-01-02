@@ -749,11 +749,12 @@ fn is_non_terminal_abbrev(tok: &str, next: &str) -> bool {
     if stem.is_empty() {
         return false;
     }
-    // Single uppercase initial (e.g. "J. K. Rowling", "A. C. McCoy", "В. И. Ленин")
+    // Single uppercase initial (e.g. "J. K. Rowling", "A. C. McCoy", "В. И. Ленин"), but a word or a name of one
+    // letter before the first word of a sentence ("So do I. Then we left.", "Plan B. It works.")
     let mut chars = stem.chars();
     if let (Some(first), None) = (chars.next(), chars.next()) {
         if first.is_uppercase() {
-            return true;
+            return !starts_clause(next);
         }
     }
     let low = clean.to_lowercase();
@@ -788,19 +789,24 @@ fn is_non_terminal_abbrev(tok: &str, next: &str) -> bool {
             }
         });
     if is_multi_dot_abbrev {
-        let next_clean = next
-            .trim_matches(|c: char| !c.is_alphabetic())
-            .to_lowercase();
-        let clause_starter = matches!(
-            next_clean.as_str(),
+        return !starts_clause(next);
+    }
+    false
+}
+
+/// A common first word of an English sentence, which no name starts with. A single capital with a dot is an initial
+/// ("A. I. Smith").
+fn starts_clause(next: &str) -> bool {
+    let initial = next.ends_with('.') && next.chars().filter(|c| c.is_alphabetic()).count() == 1;
+    let word = next.trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+    !initial
+        && matches!(
+            word.as_str(),
             "the" | "a" | "an" | "this" | "that" | "these" | "those" | "there" | "here"
                 | "he" | "she" | "it" | "they" | "we" | "you" | "i"
                 | "and" | "but" | "or" | "so" | "yet" | "however" | "then" | "after" | "before"
                 | "when" | "while" | "if" | "although" | "because" | "since" | "in" | "on" | "at" | "for"
-        );
-        return !clause_starter;
-    }
-    false
+        )
 }
 
 #[cfg(test)]
@@ -1294,6 +1300,17 @@ mod tests {
             "Call Dr. Smith now.",
         ] {
             assert_eq!(ParaState::split_texts(&mk(input)), [input], "{input}");
+        }
+    }
+
+    #[test]
+    fn a_word_of_one_letter_ends_a_sentence() {
+        for (w, next, want) in [
+            ("I.", "Then", true), ("I.", "We", true), ("B.", "It", true), ("C.", "However,", true),
+            ("J.", "K.", false), ("A.", "I.", false), ("J.", "A.", false), ("K.", "Rowling", false), ("В.", "И.", false), ("И.", "Ленин", false),
+            ("U.S.", "Army", false), ("U.S.", "The", true),
+        ] {
+            assert_eq!(is_sentence_boundary(w, Some(next)), want, "{w} {next}");
         }
     }
 
