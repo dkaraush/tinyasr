@@ -279,6 +279,7 @@ impl<'a> BpeEncoder<'a> {
     /// Encode a single word (prepends SentencePiece `▁`, except pure-Han words in Mandarin)
     /// in the first vocabulary that has all its characters, or `None`.
     fn encode_word(&self, word: &str) -> Option<Vec<u32>> {
+        let word = &*self.own_marks(word);
         // over 200 characters are over the 12 tokens of a phrase anyway, and merging takes the square of the length
         if word.is_empty() || word.chars().nth(200).is_some() {
             return None;
@@ -290,6 +291,32 @@ impl<'a> BpeEncoder<'a> {
         }
         s.push_str(word);
         self.vocabs.iter().find_map(|ids| self.merge(ids, &s))
+    }
+
+    /// A word with the marks inside it as the vocabulary writes them. Keyboards write one ’ or ' for all: the models
+    /// write ' in `McDonald's`, ʻ and ʼ in Uzbek (`Oʻzbekiston`, `maʼno`), ״ in Hebrew (`צה״ל`).
+    fn own_marks<'w>(&self, word: &'w str) -> Cow<'w, str> {
+        if !word.contains(['\'', '’', '‘', '`', '"']) {
+            return Cow::Borrowed(word);
+        }
+        let own = self.vocabs.first();
+        let writes = |piece: &str| {
+            own.is_some_and(|ids| ids.binary_search_by_key(&piece, |&id| self.pieces[id as usize].as_str()).is_ok())
+        };
+        let (uzbek, hebrew) = (writes("ʻ"), writes("״"));
+        let mut prev = ' ';
+        let mark = |c| {
+            let to = match c {
+                '\'' | '’' | '‘' | '`' if uzbek && matches!(prev, 'o' | 'O' | 'g' | 'G') => 'ʻ',
+                '\'' | '’' | '‘' | '`' if uzbek => 'ʼ',
+                '’' | '‘' if !writes(c.encode_utf8(&mut [0; 4])) => '\'',
+                '"' if hebrew => '״',
+                c => c,
+            };
+            prev = c;
+            to
+        };
+        Cow::Owned(word.chars().map(mark).collect())
     }
 
     /// BPE: from single characters, join the two neighbours that make the piece with the lowest ID (the earliest merge
@@ -501,7 +528,7 @@ fn is_pronounceable(s: &str) -> bool {
             letters += 1;
         } else if c.is_numeric() {
             digits += 1;
-        } else if !is_word_mark(c) && !joiner && !matches!(c, '-' | '\'' | '’') {
+        } else if !is_word_mark(c) && !joiner && !matches!(c, '-' | '\'' | '’' | '‘' | '`' | '"' | '״' | '׳') {
             return false;
         }
     }
@@ -608,6 +635,29 @@ mod tests {
         assert_eq!(total(&[10, 20, 30, 40]), 4.0);
         assert_eq!(total(&[10, 20, 30, 50]), 3.0);
         assert_eq!(total(&[10, 20, 9]), 0.0);
+    }
+
+    /// Phones write ’ for the apostrophe; no model does.
+    #[test]
+    fn apostrophes_as_the_vocabulary_writes_them() {
+        let encode = |letters: &str, word: &str| {
+            let mut pieces: Vec<String> = alloc::vec!["<x>".into(); 13]; // ids 0 (blank) to 12 (<eou>) are not words
+            pieces.extend(letters.chars().map(String::from));
+            let vocab = [(13..pieces.len() as u32).collect::<Vec<u32>>()];
+            let ids = BpeEncoder::new(&pieces, &vocab).encode_word(word)?;
+            Some(ids.iter().map(|&id| pieces[id as usize].as_str()).collect::<String>())
+        };
+        for word in ["don't", "don’t", "don‘t"] {
+            assert_eq!(encode("▁dont'", word).as_deref(), Some("▁don't"), "{word}");
+        }
+        for word in ["o'g'lon", "o‘g‘lon", "o’g’lon", "o`g`lon", "oʻgʻlon"] {
+            assert_eq!(encode("▁oglnʻʼ", word).as_deref(), Some("▁oʻgʻlon"), "{word}");
+        }
+        assert_eq!(encode("▁mano'ʻʼ", "ma’no").as_deref(), Some("▁maʼno"));
+        assert_eq!(encode("▁צהל״׳", "צה\"ל").as_deref(), Some("▁צה״ל"));
+        for word in ["O‘zbekiston", "צה\"ל", "צה״ל"] {
+            assert!(is_pronounceable(word), "{word}");
+        }
     }
 
     #[test]
