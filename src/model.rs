@@ -1124,12 +1124,19 @@ impl Embed {
 
 // ---------------------------------------------------------------------------------------------- model
 
-/// A recognized token: vocabulary id, output frame (40 ms) and log-probability.
+/// A recognized token: vocabulary id, output frame (40 ms) and log-probability among the tokens alone: blank is left
+/// out, as a beam also writes a token on a frame where blank leads (unsure when the token comes, not which it is).
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub id: u32,
     pub frame: u32,
     pub logp: f32,
+}
+
+/// log P(a token is written) in a step with the outputs `x` (logits or log-probabilities; blank is the first).
+fn log_written(x: &[f32]) -> f32 {
+    let lse = |v: &[f32]| crate::kernels::log_sum_exp(v, v.iter().cloned().fold(f32::MIN, f32::max));
+    lse(&x[1..]) - lse(x)
 }
 
 
@@ -2131,7 +2138,7 @@ impl Model {
                 if id == 0 {
                     break;
                 }
-                let lse = crate::kernels::log_sum_exp(&logit, m);
+                let lse = crate::kernels::log_sum_exp(&logit[1..], m); // without blank, the first output
                 toks.push(Token { id, frame: frame0 + i as u32, logp: m - lse });
                 self.advance(dec, id);
             }
@@ -2209,7 +2216,7 @@ impl Model {
                     if let Some(cg) = ctx {
                         hy.ctx = cg.step(hy.ctx, id).0;
                     }
-                    hy.toks.push(Token { id, frame: frame0 + i as u32, logp: lp });
+                    hy.toks.push(Token { id, frame: frame0 + i as u32, logp: lp - log_written(&lg[hi * vn..(hi + 1) * vn]) });
                     hy.pending = true;
                 }
                 if let Some(o) = next.iter_mut().find(|o| o.toks.len() == hy.toks.len() && o.toks.iter().zip(&hy.toks).all(|(a, b)| a.id == b.id)) {
@@ -2340,7 +2347,7 @@ impl Model {
                             if let Some(cg) = ctx {
                                 nh.ctx = cg.step(nh.ctx, id).0;
                             }
-                            nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
+                            nh.toks.push(Token { id, frame: i as u32, logp: lt[k] - log_written(&lt) });
                             nh.pending = true;
                         }
                         if d == 0 {
@@ -2404,7 +2411,7 @@ impl Model {
             } else {
                 d = argmax(&dl, 0);
                 let m = logit[best];
-                let lse = crate::kernels::log_sum_exp(&logit, m);
+                let lse = crate::kernels::log_sum_exp(&logit[1..], m); // without blank, the first output
                 toks.push(Token { id, frame: frame0 + i as u32, logp: m - lse });
                 self.advance(dec, id);
                 dec.run = if d == 0 { dec.run + 1 } else { 0 };
@@ -2761,6 +2768,13 @@ mod tests {
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn a_token_is_scored_among_the_tokens_alone() {
+        // blank 0.9, two tokens 0.09 and 0.01: the first is 0.9 of what could be written
+        let x = [0.9f32.ln(), 0.09f32.ln(), 0.01f32.ln()];
+        assert!(((x[1] - log_written(&x)).exp() - 0.9).abs() < 1e-3);
     }
 
     #[test]

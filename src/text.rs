@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 use crate::model::{LangInfo, Token, Units};
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
-/// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
-/// token; `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
-/// it (a unit inside a word).
+/// often writes trailing punctuation only once it has heard the pause after it); `lp`, `n`: the log-probabilities
+/// of its tokens with a letter or digit, summed, and how many they are ([`W::conf`]); `ts`: each token's byte offset
+/// in `w` and time (for units inside a word, [`units`]); `join`: no space before it (a unit inside a word).
 #[derive(Clone, Debug, Default)]
 pub struct W {
     pub w: String,
@@ -18,8 +18,17 @@ pub struct W {
     pub te: f64,
     pub tw: f64,
     pub lp: f32,
+    pub n: u32,
     pub ts: Vec<(usize, f64)>,
     pub join: bool,
+}
+
+impl W {
+    /// How sure the model was of the word, 0 to 1: the geometric mean of the probabilities of its tokens with a letter
+    /// or digit (a punctuation mark the model is unsure of says nothing about the word it sticks to).
+    pub fn conf(&self) -> f32 {
+        if self.n == 0 { 1.0 } else { crate::kernels::exp(self.lp / self.n as f32).min(1.0) }
+    }
 }
 
 /// The model's end-of-utterance token (v5.6): not text.
@@ -31,17 +40,19 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     for k in tk.iter().filter(|k| k.id != EOU_TOKEN) {
         let p = pieces.get(k.id as usize).map_or("", |s| s.as_str());
         let t = t0 + k.frame as f64 * 0.04;
+        let said = p.chars().any(char::is_alphanumeric);
         match out.last_mut() {
             Some(last) if !p.starts_with('▁') => {
                 last.ts.push((last.w.len(), t));
                 last.w.push_str(p);
                 last.te = t;
-                if p.chars().any(char::is_alphanumeric) {
+                if said {
                     last.tw = t;
+                    last.lp += k.logp;
+                    last.n += 1;
                 }
-                last.lp = k.logp;
             }
-            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, lp: k.logp, ts: alloc::vec![(0, t)], join: false }),
+            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, lp: if said { k.logp } else { 0.0 }, n: said as u32, ts: alloc::vec![(0, t)], join: false }),
         }
     }
     out.retain(|w| !w.w.is_empty());
@@ -157,7 +168,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
             let (b0, b1) = (ch[x].0, ch[y - 1].0);
             let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
             let (t, te) = (time(b0), time(b1));
-            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, n: w.n, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
         }
     }
     out
@@ -193,7 +204,7 @@ fn char_units(w: W, out: &mut Vec<W>) {
         let (b0, b1) = (ch[x].0, ch[y - 1].0);
         let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
         let (t, te) = (time(b0), time(b1));
-        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, n: w.n, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
     }
 }
 
@@ -379,6 +390,19 @@ mod tests {
         // the kept tokens still time the units
         let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
         assert_eq!(u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(), [("哋", 1.6), ("去", 2.0)]);
+    }
+
+    #[test]
+    fn conf_is_the_mean_of_the_tokens_with_a_letter_or_digit() {
+        let pieces: Vec<String> = ["", "▁Par", "ac", "etamol", ",", "▁—"].iter().map(|s| (*s).into()).collect();
+        let tk: Vec<Token> = [(1, -0.25), (2, -1.5), (3, -0.25), (4, -3.0), (5, -2.0)]
+            .iter()
+            .map(|&(id, logp)| Token { id, frame: id, logp })
+            .collect();
+        let ws = words(&pieces, &tk, 0.0);
+        // the comma and the dash do not count
+        assert_eq!(ws.iter().map(|w| (w.w.as_str(), w.lp, w.n)).collect::<Vec<_>>(), [("Paracetamol,", -2.0, 3), ("—", 0.0, 0)]);
+        assert!((ws[0].conf() - (-2.0f32 / 3.0).exp()).abs() < 1e-3 && ws[1].conf() == 1.0);
     }
 
     #[test]

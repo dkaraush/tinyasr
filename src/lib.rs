@@ -112,13 +112,16 @@ fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
 }
 
 /// A recognized word: its text (with punctuation) and times (s from the start of the audio). `join`: written without a
-/// space before it (Khmer: a word is cut into syllables, Chinese into characters, each with its own times).
+/// space before it (Khmer: a word is cut into syllables, Chinese into characters, each with its own times). `conf`:
+/// how sure the model was of the word, 0 to 1: the geometric mean of the probabilities of its tokens with a letter or
+/// digit, in the pass that wrote it (1 for a paragraph break). A score to rank words by, not a calibrated probability.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {
     pub text: String,
     pub start: f32,
     pub end: f32,
     pub join: bool,
+    pub conf: f32,
 }
 
 /// What recognition reports, in order.
