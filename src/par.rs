@@ -493,25 +493,367 @@ mod imp {
     }
 }
 
-/// Without std: one thread.
-#[cfg(not(feature = "std"))]
-mod imp {
+/// Lock-free-guarded `no_std` helpers for host `parallel_for` dispatch (also unit-tested under `std`).
+#[cfg(any(not(feature = "std"), test))]
+#[allow(unsafe_code)]
+mod host_sync {
     use alloc::vec::Vec;
+    use core::cell::UnsafeCell;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    pub fn threads() -> usize {
-        1
+    const EMPTY: u8 = 0;
+    const CLAIMED: u8 = 1;
+    const READY: u8 = 2;
+
+    /// Minimal spin-lock for short critical sections in `no_std` (never held while running user callbacks).
+    #[cfg(not(feature = "std"))]
+    pub(crate) struct SpinLock<T> {
+        locked: AtomicBool,
+        val: UnsafeCell<T>,
     }
 
-    pub fn serial<R>(body: impl FnOnce() -> R) -> R {
+    // SAFETY: access to `val` is serialized by `locked` with Acquire/Release ordering.
+    #[cfg(not(feature = "std"))]
+    unsafe impl<T: Send> Sync for SpinLock<T> {}
+    #[cfg(not(feature = "std"))]
+    unsafe impl<T: Send> Send for SpinLock<T> {}
+
+    #[cfg(not(feature = "std"))]
+    impl<T> SpinLock<T> {
+        pub(crate) const fn new(val: T) -> Self {
+            SpinLock { locked: AtomicBool::new(false), val: UnsafeCell::new(val) }
+        }
+
+        pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+            while self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
+            }
+            struct Unlock<'a>(&'a AtomicBool);
+            impl Drop for Unlock<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _u = Unlock(&self.locked);
+            // SAFETY: exclusive access is guaranteed while `locked == true`.
+            f(unsafe { &mut *self.val.get() })
+        }
+    }
+
+    struct Chunk<T> {
+        ptr: *mut T,
+        len: usize,
+        claimed: AtomicBool,
+    }
+
+    // SAFETY: each `Chunk` holds a disjoint slice from `out.chunks_mut(...)` and `claimed` ensures
+    // at most one task ever materializes `&mut [T]` for a given index.
+    unsafe impl<T: Send> Send for Chunk<T> {}
+    unsafe impl<T: Send> Sync for Chunk<T> {}
+
+    /// Runs `f(i, chunk_i)` over disjoint chunks of `out` using `run`, guarding each chunk against duplicate calls.
+    pub(crate) fn chunks_mut_with<T: Send>(
+        out: &mut [T],
+        len: usize,
+        run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
+        f: &(dyn Fn(usize, &mut [T]) + Sync),
+    ) {
+        let parts: Vec<Chunk<T>> = out
+            .chunks_mut(len.max(1))
+            .map(|s| Chunk { ptr: s.as_mut_ptr(), len: s.len(), claimed: AtomicBool::new(false) })
+            .collect();
+        run(parts.len(), &|i| {
+            let Some(c) = parts.get(i) else { return };
+            if !c.claimed.swap(true, Ordering::AcqRel) {
+                // SAFETY: chunks are disjoint, live for this call, and `claimed` allows at most one mutable borrow.
+                let slice = unsafe { core::slice::from_raw_parts_mut(c.ptr, c.len) };
+                f(i, slice);
+            }
+        });
+    }
+
+    struct Slot<T> {
+        state: AtomicU8,
+        val: UnsafeCell<MaybeUninit<T>>,
+    }
+
+    // SAFETY: `state` transitions strictly EMPTY -> CLAIMED -> READY with Acquire/Release ordering.
+    unsafe impl<T: Send> Send for Slot<T> {}
+    unsafe impl<T: Send> Sync for Slot<T> {}
+
+    impl<T> Drop for Slot<T> {
+        fn drop(&mut self) {
+            if *self.state.get_mut() == READY {
+                // SAFETY: state == READY guarantees `val` was initialized and not yet taken.
+                unsafe { (*self.val.get()).assume_init_drop() };
+            }
+        }
+    }
+
+    /// Runs `f(i)` for `0..n` using `run`, collecting results with duplicate-call and panic-drop safety.
+    pub(crate) fn map_with<T: Send>(
+        n: usize,
+        run: impl FnOnce(usize, &(dyn Fn(usize) + Sync)),
+        f: &(dyn Fn(usize) -> T + Sync),
+    ) -> Vec<T> {
+        let mut slots: Vec<Slot<T>> = (0..n)
+            .map(|_| Slot { state: AtomicU8::new(EMPTY), val: UnsafeCell::new(MaybeUninit::uninit()) })
+            .collect();
+        run(n, &|i| {
+            let Some(s) = slots.get(i) else { return };
+            if s.state.compare_exchange(EMPTY, CLAIMED, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                let v = f(i);
+                // SAFETY: this thread exclusively owns `s.val` while `state == CLAIMED`.
+                unsafe { (*s.val.get()).write(v) };
+                s.state.store(READY, Ordering::Release);
+            }
+        });
+        let mut out = Vec::with_capacity(n);
+        for s in &mut slots {
+            assert_eq!(*s.state.get_mut(), READY, "every task ran");
+            *s.state.get_mut() = EMPTY;
+            // SAFETY: checked READY above; state reset to EMPTY so `Drop` will not double-drop.
+            out.push(unsafe { (*s.val.get()).assume_init_read() });
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicUsize;
+
+        #[test]
+        fn chunks_mut_and_map_handle_threads_and_duplicates() {
+            let mut data: Vec<usize> = (0..100).collect();
+            let calls = AtomicUsize::new(0);
+            chunks_mut_with(
+                &mut data,
+                16,
+                |n, task| {
+                    std::thread::scope(|s| {
+                        for i in 0..n {
+                            // Invoke every task twice concurrently to verify the duplicate-call guard.
+                            s.spawn(move || task(i));
+                            s.spawn(move || task(i));
+                        }
+                    });
+                },
+                &|i, slice| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    for x in slice {
+                        *x += i;
+                    }
+                },
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 7);
+            for (idx, &v) in data.iter().enumerate() {
+                assert_eq!(v, idx + idx / 16);
+            }
+
+            let mapped = map_with(
+                16,
+                |n, task| {
+                    std::thread::scope(|s| {
+                        for i in (0..n).rev() {
+                            s.spawn(move || task(i));
+                            s.spawn(move || task(i));
+                        }
+                    });
+                },
+                &|i| alloc::format!("item-{i}"),
+            );
+            assert_eq!(mapped.len(), 16);
+            assert_eq!(mapped[5], "item-5");
+        }
+
+        #[test]
+        fn map_drops_completed_slots_on_panic() {
+            let alive = Arc::new(AtomicUsize::new(0));
+            struct Tracked(Arc<AtomicUsize>);
+            impl Drop for Tracked {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                map_with(
+                    8,
+                    |n, task| {
+                        for i in 0..n {
+                            task(i);
+                        }
+                    },
+                    &|i| {
+                        if i == 5 {
+                            panic!("boom");
+                        }
+                        alive.fetch_add(1, Ordering::Relaxed);
+                        Tracked(alive.clone())
+                    },
+                )
+            }));
+            assert!(r.is_err());
+            assert_eq!(alive.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+/// Without std: runs through the host's `parallel_for` when one is set (single-threaded otherwise).
+/// Because `no_std` has no `thread_local!`, the active executor lives in a spin-locked global slot;
+/// the lock is never held while invoking user callbacks or host tasks.
+#[cfg(not(feature = "std"))]
+mod imp {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::host_sync::{SpinLock, chunks_mut_with, map_with};
+
+    /// A host's parallel-for: run task(i) for every i in 0..n, possibly at the same time, and return when all have
+    /// finished.
+    pub type ParallelFor = Box<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
+
+    /// How tasks run.
+    pub enum Exec {
+        Host(ParallelFor, usize),
+    }
+
+    impl Exec {
+        fn threads(&self) -> usize {
+            match self {
+                Exec::Host(_, t) => *t,
+            }
+        }
+    }
+
+    struct Global {
+        exec: Option<Arc<Exec>>,
+        closing: bool,
+    }
+
+    static CUR: SpinLock<Global> = SpinLock::new(Global { exec: None, closing: false });
+    // Ensures only one top-level `enter` owns `CUR`, and waits for any in-flight `run()` call before returning
+    // so a host cannot free `user` data while another thread is still inside the callback.
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Puts the previous executor back unless the owning `enter` is closing, also when unwinding.
+    struct Restore(Option<Arc<Exec>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CUR.with(|g| {
+                if !g.closing {
+                    g.exec = prev;
+                }
+            });
+        }
+    }
+
+    /// Decrements `IN_FLIGHT` after restoring `CUR` so `ReleaseEnter` waits for both.
+    struct EndFlight;
+
+    impl Drop for EndFlight {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Marks `CUR` closing, waits for any in-flight callback to exit, then releases ownership.
+    struct ReleaseEnter;
+
+    impl Drop for ReleaseEnter {
+        fn drop(&mut self) {
+            CUR.with(|g| {
+                g.closing = true;
+                g.exec = None;
+            });
+            while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            CUR.with(|g| {
+                g.closing = false;
+                g.exec = None;
+            });
+            ENTERED.store(false, Ordering::Release);
+        }
+    }
+
+    /// Runs `body` with `exec` as the active executor.
+    /// If another top-level pass already owns the global slot, `body` runs without modifying `CUR`.
+    pub fn enter<R>(exec: Option<&Arc<Exec>>, body: impl FnOnce() -> R) -> R {
+        if exec.is_none() || ENTERED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return body();
+        }
+        let _own = ReleaseEnter;
+        CUR.with(|g| {
+            g.closing = false;
+            g.exec = exec.cloned();
+        });
         body()
     }
 
-    pub fn chunks_mut<T>(out: &mut [T], len: usize, _work: usize, f: impl Fn(usize, &mut [T])) {
-        out.chunks_mut(len.max(1)).enumerate().for_each(|(i, c)| f(i, c));
+    /// Runs `body` on one thread (its steps are not split).
+    pub fn serial<R>(body: impl FnOnce() -> R) -> R {
+        let prev = CUR.with(|g| g.exec.take());
+        let _r = Restore(prev);
+        body()
     }
 
-    pub fn map<T>(n: usize, _work: usize, f: impl Fn(usize) -> T) -> Vec<T> {
-        (0..n).map(f).collect()
+    /// Threads the current step may use.
+    pub fn threads() -> usize {
+        CUR.with(|g| if g.closing { 1 } else { g.exec.as_ref().map_or(1, |e| e.threads()) })
+    }
+
+    /// f(i) for every i in 0..n, on the current executor's threads.
+    pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
+        let ex = if n > 1 {
+            CUR.with(|g| {
+                if g.closing {
+                    return None;
+                }
+                let ex = g.exec.as_ref().filter(|e| e.threads() > 1).cloned()?;
+                g.exec = None; // tasks run single-threaded inside
+                IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+                Some(ex)
+            })
+        } else {
+            None
+        };
+        let Some(ex) = ex else {
+            (0..n).for_each(f);
+            return;
+        };
+        // Drop order: `_r` restores `CUR` (if not closing), then `_flight` decrements `IN_FLIGHT`.
+        let _flight = EndFlight;
+        let _r = Restore(Some(ex.clone()));
+        match &*ex {
+            Exec::Host(h, _) => h(n, f),
+        }
+    }
+
+    /// f(i, chunk i) for the chunks of `out` (`len` values each, the last one shorter), in parallel when the current
+    /// executor has threads and the step (`work` in all) is worth it.
+    pub fn chunks_mut<T: Send>(out: &mut [T], len: usize, work: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        if work < super::MIN_WORK || out.len() <= len || threads() < 2 {
+            out.chunks_mut(len.max(1)).enumerate().for_each(|(i, c)| f(i, c));
+            return;
+        }
+        chunks_mut_with(out, len, run, &f);
+    }
+
+    /// [f(0), .., f(n - 1)], in parallel when the current executor has threads and the step (`work` in all) is
+    /// worth it.
+    pub fn map<T: Send>(n: usize, work: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        if work < super::MIN_WORK || n < 2 || threads() < 2 {
+            return (0..n).map(f).collect();
+        }
+        map_with(n, run, &f)
     }
 }
 

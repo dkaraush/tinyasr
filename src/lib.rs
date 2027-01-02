@@ -149,7 +149,6 @@ pub struct Models {
     asr: model::Model,
     vad: Vad,
     pub(crate) para: Option<tinypar::TinyPar>,
-    #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
 }
 
@@ -159,7 +158,6 @@ impl Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
             vad: Vad::from_onnx(f.vad)?,
             para: None,
-            #[cfg(feature = "std")]
             exec: None,
         })
     }
@@ -210,17 +208,13 @@ impl Models {
     /// Run the bigger steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for every i in
     /// 0..n, possibly at the same time, and return when all have finished. `threads`: how many it runs at once (steps
     /// too small to be worth splitting stay on one thread).
-    #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 
     /// Runs `body` with this instance's threads.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
-        #[cfg(feature = "std")]
         let r = par::enter(self.exec.as_ref(), body);
-        #[cfg(not(feature = "std"))]
-        let r = body();
         pool::clear(); // the pass's temporary buffers
         r
     }

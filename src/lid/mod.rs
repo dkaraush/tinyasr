@@ -80,7 +80,6 @@ pub struct Model {
     pool_b: Vec<f32>,
     norm: (Vec<f32>, Vec<f32>),
     head: Linear,
-    #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
     vad: Option<crate::Vad>, // for `speech` (`set_vad`)
 }
@@ -386,7 +385,6 @@ impl Model {
             pool_b,
             norm,
             head,
-            #[cfg(feature = "std")]
             exec: None,
             vad: None,
         })
@@ -473,26 +471,19 @@ impl Model {
     /// Runs `predict_parallel`'s steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for
     /// every i in 0..n, possibly at the same time, and return when all have finished. `threads`: how many it runs at
     /// once.
-    #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 
-    /// `predict` on the threads `set_threads` allows (one at a time: a second parallel prediction while one runs
-    /// runs on its own thread). The same result as `predict`.
+    /// `predict` on the threads `set_threads` / `set_parallel_for` allows (one at a time: a second parallel prediction
+    /// while one runs runs on its own thread). The same result as `predict`.
     pub fn predict_parallel(&self, audio: &[f32], mode: Mode) -> Vec<f32> {
-        #[cfg(feature = "std")]
-        return par::enter(self.exec.as_ref(), || self.predict(audio, mode));
-        #[cfg(not(feature = "std"))]
-        self.predict(audio, mode)
+        par::enter(self.exec.as_ref(), || self.predict(audio, mode))
     }
 
-    /// `predict_resampled` on the threads `set_threads` allows (see `predict_parallel`).
+    /// `predict_resampled` on the threads `set_threads` / `set_parallel_for` allows (see `predict_parallel`).
     pub fn predict_resampled_parallel(&self, audio: &[f32], sample_rate: u32, mode: Mode) -> Vec<f32> {
-        #[cfg(feature = "std")]
-        return par::enter(self.exec.as_ref(), || self.predict_resampled(audio, sample_rate, mode));
-        #[cfg(not(feature = "std"))]
-        self.predict_resampled(audio, sample_rate, mode)
+        par::enter(self.exec.as_ref(), || self.predict_resampled(audio, sample_rate, mode))
     }
 
     /// Language codes (ISO 639-1 where one exists), in the order of `predict`'s output.

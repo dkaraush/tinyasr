@@ -338,15 +338,11 @@ pub type Task = unsafe extern "C" fn(ctx: *mut core::ffi::c_void, i: usize);
 pub type ParallelFor = unsafe extern "C" fn(user: *mut core::ffi::c_void, n: usize, task: Task, ctx: *mut core::ffi::c_void);
 
 /// The host's `user` pointer, handed back to its parallel-for from whichever thread runs a step.
-#[cfg(feature = "std")]
 struct User(*mut core::ffi::c_void);
 // SAFETY: the host promises its parallel-for may be called from any thread (tinyasr.h).
-#[cfg(feature = "std")]
 unsafe impl Send for User {}
-#[cfg(feature = "std")]
 unsafe impl Sync for User {}
 
-#[cfg(feature = "std")]
 impl User {
     /// (a method: closures capture the whole wrapper, not its field)
     fn get(&self) -> *mut core::ffi::c_void {
@@ -358,10 +354,9 @@ impl User {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
     // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
-    #[cfg(feature = "std")]
     if let Some(m) = unsafe { m.as_mut() } {
         let Some(f) = f else {
-            m.set_threads(1);
+            m.set_parallel_for(1, |_, _| {});
             return;
         };
         let user = User(user);
@@ -376,8 +371,6 @@ pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<Para
             unsafe { f(user.get(), n, tramp, ctx) };
         });
     }
-    #[cfg(not(feature = "std"))]
-    let _ = (m, f, user, threads);
 }
 
 /// Streaming chunk of the recognizer (ms).
