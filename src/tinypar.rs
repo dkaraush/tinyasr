@@ -762,13 +762,24 @@ fn is_non_terminal_abbrev(tok: &str, next: &str) -> bool {
         low.as_str(),
         "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st." | "rev." | "gen." | "col." | "maj."
             | "capt." | "lt." | "sgt." | "gov." | "sen." | "rep." | "pres." | "fr." | "mt." | "ft." | "vs."
-            | "no." | "fig." | "vol." | "ch." | "sec." | "art." | "dept." | "univ." | "approx." | "est."
-            | "e.g." | "i.e." | "etc."
+            | "dept." | "univ." | "approx." | "e.g." | "i.e."
             | "г." | "ул." | "д." | "кв." | "просп." | "пр." | "им." | "св." | "акад." | "проф." | "тов."
-            | "гр." | "стр." | "рис." | "гл." | "см." | "др." | "т.е." | "т.д." | "т.п."
+            | "гр." | "см." | "т.е."
             | "m." | "mme." | "mlle." | "hr." | "hrn." | "bzw." | "z.b." | "d.h." | "srta." | "sra." | "dra."
     ) {
         return true;
+    }
+    // References to a number: "No. 5", "Fig. 2", but "Is it ready? No. Ask tomorrow."
+    if matches!(
+        low.as_str(),
+        "no." | "fig." | "vol." | "ch." | "sec." | "art." | "est." | "стр." | "рис." | "гл."
+    ) {
+        return next.chars().find(|c| c.is_alphanumeric()).is_some_and(char::is_numeric);
+    }
+    // These close a list. The next word has a capital (the caller looked), so it starts a sentence:
+    // "... и т.д. Потом мы пошли домой."
+    if matches!(low.as_str(), "etc." | "т.д." | "т.п." | "др.") {
+        return false;
     }
     // Multi-dot initialisms like "U.S.", "U.K.", "U.S.A.", "Ph.D.", "a.m.", "p.m." before a modifier/noun
     // (still allow sentence end before common clause starters like "He", "The", "Then", "In", "But", "However").
@@ -1261,6 +1272,18 @@ mod tests {
             h1_b: vec![0.0; D_MODEL],
             h3_w: Packed::from_rows(&vec![0.0; 3 * D_MODEL], 3, D_MODEL),
             h3_b: vec![0.0, 0.0, 10.0],
+        }
+    }
+
+    #[test]
+    fn words_that_are_abbreviations_only_before_a_number() {
+        for (w, next, want) in [
+            ("No.", "Ask", true), ("no.", "I", true), ("No.", "5", false), ("No.", "№5", false), ("Fig.", "2", false),
+            ("art.", "Then", true), ("sec.", "Wait", true), ("est.", "1998", false), ("стр.", "12", false), ("рис.", "Потом", true),
+            ("etc.", "Then", true), ("etc.", "and", false), ("т.д.", "Потом", true), ("т.п.", "Мы", true), ("др.", "Они", true),
+            ("др.", "и", false), ("т.е.", "Москва", false), ("Dr.", "Smith", false),
+        ] {
+            assert_eq!(is_sentence_boundary(w, Some(next)), want, "{w} {next}");
         }
     }
 
