@@ -23,8 +23,10 @@ const MAX_PHRASES: usize = 32;
 struct Node {
     edges: Vec<(u32, u16)>, // sorted by token id
     fail: u16,
-    pending: f32, // uncommitted bonus along current partial prefix (0 at root and at complete-match nodes)
-    output: f32,  // bonus committed when entering this node (non-zero at complete-match nodes)
+    dict_fail: u16,   // nearest proper suffix node that is a complete phrase
+    pending: f32,     // uncommitted bonus along current partial prefix (0 at root and at complete-match nodes)
+    output: f32,      // bonus committed when entering this node (non-zero at complete-match nodes)
+    dict_output: f32, // summed bonus from overlapping complete-match suffixes reachable via dict_fail
 }
 
 /// Compact Aho-Corasick context graph over BPE token IDs for one language.
@@ -85,42 +87,47 @@ impl ContextGraph {
 
     /// Build the Aho-Corasick automaton directly from token ID sequences (also used by unit tests).
     pub(crate) fn from_token_seqs(seqs: &[Vec<u32>], vocab_size: usize, score: f32) -> Self {
-        let mut nodes = vec![Node { edges: Vec::new(), fail: 0, pending: 0.0, output: 0.0 }];
+        let mut nodes = vec![Node { edges: Vec::new(), fail: 0, dict_fail: 0, pending: 0.0, output: 0.0, dict_output: 0.0 }];
         let mut is_end = vec![false];
 
-        // 1. Insert all sequences into trie.
+        // 1. Insert all sequences into trie; skip marking is_end if truncated at u16::MAX.
         for seq in seqs {
             if seq.is_empty() {
                 continue;
             }
             let mut cur = 0usize;
+            let mut truncated = false;
             for &tok in seq {
                 if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(t, _)| t == tok) {
                     cur = next as usize;
                 } else {
                     if nodes.len() >= u16::MAX as usize {
+                        truncated = true;
                         break;
                     }
                     let next = nodes.len() as u16;
                     nodes[cur].edges.push((tok, next));
-                    nodes.push(Node { edges: Vec::new(), fail: 0, pending: 0.0, output: 0.0 });
+                    nodes.push(Node { edges: Vec::new(), fail: 0, dict_fail: 0, pending: 0.0, output: 0.0, dict_output: 0.0 });
                     is_end.push(false);
                     cur = next as usize;
                 }
             }
-            is_end[cur] = true;
+            if !truncated {
+                is_end[cur] = true;
+            }
         }
 
         for n in &mut nodes {
             n.edges.sort_unstable_by_key(|&(t, _)| t);
         }
 
-        // 2. BFS: compute pending/output scores and Aho-Corasick failure links.
+        // 2. BFS: compute pending/output scores, Aho-Corasick failure links, and dictionary-suffix links.
         let mut q = VecDeque::new();
         let root_edges = nodes[0].edges.clone();
         for &(_, child) in &root_edges {
             let c = child as usize;
             nodes[c].fail = 0;
+            nodes[c].dict_fail = 0;
             if is_end[c] {
                 nodes[c].output = score;
                 nodes[c].pending = 0.0;
@@ -147,6 +154,12 @@ impl ContextGraph {
                 }
                 let fail_target = find_edge(&nodes[f].edges, tok).unwrap_or(0);
                 nodes[c].fail = fail_target;
+                let ft = fail_target as usize;
+                let df = if is_end[ft] { ft } else { nodes[ft].dict_fail as usize };
+                nodes[c].dict_fail = df as u16;
+                if df != 0 && !is_end[c] {
+                    nodes[c].dict_output = nodes[df].output + nodes[df].dict_output;
+                }
                 q.push_back(c);
             }
         }
@@ -171,7 +184,7 @@ impl ContextGraph {
                 return (0, 0.0);
             }
             return match self.nodes.get(next as usize) {
-                Some(n) => (next, n.pending + n.output),
+                Some(n) => (next, n.pending + n.output + n.dict_output),
                 None => (0, 0.0),
             };
         }
@@ -196,7 +209,7 @@ impl ContextGraph {
             }
         };
         match self.nodes.get(next as usize) {
-            Some(n) => (next, n.pending + n.output - prev_pending),
+            Some(n) => (next, n.pending + n.output + n.dict_output - prev_pending),
             None => (0, -prev_pending),
         }
     }
@@ -227,7 +240,7 @@ fn find_edge(edges: &[(u32, u16)], tok: u32) -> Option<u16> {
 /// training frequency) restricted to one language's allowed token IDs.
 struct BpeEncoder<'a> {
     pieces: &'a [String],
-    allowed: Vec<u32>,
+    by_byte: Vec<Vec<u32>>, // 256 buckets keyed by piece's first UTF-8 byte
     vocab_size: usize,
 }
 
@@ -244,7 +257,13 @@ impl<'a> BpeEncoder<'a> {
             .collect();
         allowed.sort_unstable();
         allowed.dedup();
-        BpeEncoder { pieces, allowed, vocab_size: pieces.len().max(1) }
+        let mut by_byte: Vec<Vec<u32>> = vec![Vec::new(); 256];
+        for id in allowed {
+            if let Some(b) = pieces.get(id as usize).and_then(|p| p.as_bytes().first()) {
+                by_byte[*b as usize].push(id);
+            }
+        }
+        BpeEncoder { pieces, by_byte, vocab_size: pieces.len().max(1) }
     }
 
     /// Encode a single word (prepends SentencePiece `▁`) using DP to find the minimum-piece,
@@ -257,6 +276,7 @@ impl<'a> BpeEncoder<'a> {
         s.push('▁');
         s.push_str(word);
         let n = s.len();
+        let bytes = s.as_bytes();
         // dp[i] = (piece_count, piece_id_sum, prev_byte_pos, piece_id)
         let mut dp: Vec<(usize, u64, usize, u32)> = vec![(usize::MAX, u64::MAX, 0, 0); n + 1];
         dp[0] = (0, 0, 0, 0);
@@ -268,7 +288,8 @@ impl<'a> BpeEncoder<'a> {
             let Some(rem) = s.get(pos..) else {
                 continue;
             };
-            for &id in &self.allowed {
+            let bucket = &self.by_byte[bytes[pos] as usize];
+            for &id in bucket {
                 let Some(p) = self.pieces.get(id as usize) else {
                     continue;
                 };
@@ -465,6 +486,10 @@ fn ortho_flags(s: &str, mid_sentence: bool) -> (bool, bool, bool) {
 fn to_lower(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
+        if c == 'İ' {
+            out.push('i'); // avoid stray U+0307 combining dot above
+            continue;
+        }
         for lc in c.to_lowercase() {
             out.push(lc);
         }
@@ -518,6 +543,34 @@ mod tests {
         // Partial match cut off at EOF: 10 -> 20 -> finalize (must refund to exact 0.0!)
         let total_eof_partial = pd1 + pd2 + cg.finalize(p2);
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
+    }
+
+    #[test]
+    fn turkish_dotted_i_lowercases_cleanly() {
+        assert_eq!(to_lower("İstanbul"), "istanbul");
+        assert_eq!(to_lower("İrem"), "irem");
+    }
+
+    #[test]
+    fn overlapping_suffix_bonus_preserved() {
+        let ov = ContextGraph::from_token_seqs(&[vec![10, 20, 30], vec![20]], 64, 1.5);
+        let (s1, d1) = ov.step(0, 10);
+        let (s2, d2) = ov.step(s1, 20);
+        let (s3, d3) = ov.step(s2, 99);
+        let total = d1 + d2 + d3 + ov.finalize(s3);
+        assert!((total - 1.5).abs() < 1e-5, "expected +1.5 for suffix [20], got {total}");
+
+        let g = ContextGraph::from_token_seqs(&[vec![10, 20, 30, 40], vec![20, 30]], 100, 1.0);
+        for seq in [&[5, 20, 30, 99][..], &[10, 20, 30, 99][..]] {
+            let (mut s, mut tot) = (0u16, 0.0f32);
+            for &t in seq {
+                let (ns, d) = g.step(s, t);
+                s = ns;
+                tot += d;
+            }
+            tot += g.finalize(s);
+            assert!((tot - 2.0).abs() < 1e-5, "seq {seq:?}: expected 2.0, got {tot}");
+        }
     }
 
     #[test]

@@ -253,9 +253,9 @@ pub fn heard_until(w: &mut W, t: f64) {
 const LAG: f64 = 0.32;
 
 /// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
-/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
+/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote, parenthesis, bracket, or bidi/ZWNJ mark.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
-    let w = w.strip_suffix(['"', '»']).unwrap_or(w);
+    let w = w.trim_end_matches(['"', '»', '”', '’', '\'', ')', '）', ']', '}', '›', '」', '』', '》', '】', '〉', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}']);
     w.ends_with(['.', '?', '!', '…', '។', '؟']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
@@ -273,10 +273,9 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
-/// Chinese ，、；：).
+/// Without trailing , ; : U+2014 U+2013 - (Persian ، ؛) or bidi/ZWNJ marks or the language's own marks from the model file.
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
-    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
+    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '\u{2014}' | '\u{2013}' | '-' | '،' | '؛' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}') || lang.trim.contains(c))
 }
 
 /// The first letter in upper case (not after a digit: "20th").
@@ -301,6 +300,9 @@ pub fn norm(w: &str) -> String {
 /// the wrong direction, so the direction comes from the position first: a mark in front of a word opens, one after it
 /// closes; then unmatched marks are dropped.
 pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
+    if !ws.iter().any(|w| w.w.contains(['«', '»'])) {
+        return ws;
+    }
     let edge = |s: &str, front: bool| -> usize {
         // bytes of the leading (front) or trailing run of non-letters / non-digits
         if front {
@@ -400,5 +402,8 @@ mod tests {
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
         assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+        assert!(is_end("done.’", &ru) && is_end("done.)", &ru) && is_end("done.]", &ru));
+        assert!(is_end("سلام.\u{200c}", &ru));
+        assert_eq!(trim_trail("سلام،\u{200c}", &ru), "سلام");
     }
 }
