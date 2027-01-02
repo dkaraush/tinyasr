@@ -255,17 +255,30 @@ pub unsafe extern "C" fn tinylid_detect(
     1
 }
 
-/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
+// `include/tinylid.h` documents a fixed 80 * 3000 output buffer for `tinylid_log_mel`.
+const LOG_MEL_MELS: usize = 80;
+const LOG_MEL_FRAMES: usize = 3000;
+const LOG_MEL_LEN: usize = LOG_MEL_MELS * LOG_MEL_FRAMES;
+
+/// Whisper log-mel (80 x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Returns -1 if `h`, `audio` or `out` is NULL, `sample_rate` is unsupported, or the model's `n_mels` is not 80.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || out.is_null() || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate)) {
+    if audio.is_null()
+        || out.is_null()
+        || h.model.n_mels() != LOG_MEL_MELS
+        || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate))
+    {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };
     let audio = crate::lid::resample(crate::lid::first_30s(audio, sample_rate), sample_rate, crate::lid::SAMPLE_RATE);
     let mel = h.model.log_mel_30s(&audio);
-    unsafe { core::slice::from_raw_parts_mut(out, mel.len()) }.copy_from_slice(&mel);
+    if mel.len() != LOG_MEL_LEN {
+        return -1;
+    }
+    unsafe { core::slice::from_raw_parts_mut(out, LOG_MEL_LEN) }.copy_from_slice(&mel);
     0
 }
 
@@ -285,6 +298,64 @@ pub extern "C" fn tinylid_alloc(len: usize) -> *mut u8 {
 pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
     if let (false, Some(l)) = (p.is_null(), layout(len)) {
         unsafe { alloc::alloc::dealloc(p, l) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::{Linear, Packed, Weight};
+    use crate::lid::{Fft400, N_BINS};
+
+    fn stub_handle(n_mels: usize) -> Handle {
+        let zero_lin = |rows: usize, cols: usize| Linear {
+            w: Weight::F32(Packed::from_rows(&vec![0.0; rows * cols], rows, cols)),
+            b: Some(vec![0.0; rows]),
+        };
+        let model = Model {
+            n_mels,
+            d: 4,
+            heads: 1,
+            langs: vec![alloc::string::String::from("en")],
+            sisters: vec![Vec::new()],
+            mel_filters: Packed::from_rows(&vec![0.0; n_mels * N_BINS], n_mels, N_BINS),
+            fft: Fft400::new(),
+            pos: Vec::new(),
+            conv1: zero_lin(4, n_mels * 3),
+            conv2: zero_lin(4, 12),
+            layers: Vec::new(),
+            ln_out: (vec![1.0; 4], vec![0.0; 4]),
+            pool: vec![0.0; 4],
+            pool_b: vec![0.0; 1],
+            norm: (vec![1.0; 4], vec![0.0; 4]),
+            head: zero_lin(1, 4),
+            #[cfg(feature = "std")]
+            exec: None,
+            vad: None,
+        };
+        Handle {
+            model,
+            names: vec![b"en\0".to_vec()],
+        }
+    }
+
+    #[test]
+    fn log_mel_rejects_mismatched_n_mels() {
+        let h = stub_handle(81);
+        let audio = [0.0f32; 160];
+        let mut out = [123.0f32; 16];
+        let rc = unsafe { tinylid_log_mel(&h, audio.as_ptr(), audio.len(), crate::lid::SAMPLE_RATE, out.as_mut_ptr()) };
+        assert_eq!(rc, -1);
+        assert!(out.iter().all(|&v| v == 123.0));
+    }
+
+    #[test]
+    fn log_mel_accepts_80_mels() {
+        let h = stub_handle(80);
+        let audio = [0.0f32; 160];
+        let mut out = vec![0.0f32; LOG_MEL_LEN];
+        let rc = unsafe { tinylid_log_mel(&h, audio.as_ptr(), audio.len(), crate::lid::SAMPLE_RATE, out.as_mut_ptr()) };
+        assert_eq!(rc, 0);
     }
 }
 
