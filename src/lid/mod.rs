@@ -1025,12 +1025,20 @@ fn renamed(code: &str) -> &str {
     }
 }
 
+/// Compare language codes ignoring ASCII case, treating `_` and `-` as equal (matching `one_lang`).
+fn same_code(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_')))
+}
+
 /// `allowed` names model language `lang`: the same code, its base ("ku" allows "ku-Sorani"), or a variant of it
-/// ("uz-Cyrl" allows "uz"); case-insensitively.
+/// ("uz-Cyrl" allows "uz"); case-insensitively, with `_` equal to `-`.
 fn allows(allowed: &str, lang: &str) -> bool {
-    allowed.eq_ignore_ascii_case(lang)
-        || base(allowed).eq_ignore_ascii_case(lang)
-        || (base(allowed).len() == allowed.len() && allowed.eq_ignore_ascii_case(base(lang)))
+    same_code(allowed, lang)
+        || same_code(base(allowed), lang)
+        || (base(allowed).len() == allowed.len() && same_code(allowed, base(lang)))
 }
 
 fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allowed: &[&str]) -> Vec<f32> {
@@ -1165,6 +1173,20 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+
+    #[test]
+    fn allows_treats_underscore_and_hyphen_equally() {
+        assert!(allows("ku_Sorani", "ku-Sorani"));
+        assert!(allows("ku-Sorani", "ku_Sorani"));
+        assert!(allows("KU_sorani", "ku-Sorani"));
+
+        let l = langs(&["ku-Sorani", "ku-Kurmanji", "other"]);
+        let s = resolve_sisters(&l, &vec![Vec::new(); 3]);
+        assert_eq!(pick(&l, &s, &[0.8, 0.1, 0.1], &["ku_Sorani"]).map(|(c, _)| c).as_deref(), Some("ku_Sorani"));
+        assert_eq!(pick(&l, &s, &[0.1, 0.8, 0.1], &["ku_Kurmanji"]).map(|(c, _)| c).as_deref(), Some("ku_Kurmanji"));
+        let r = restrict_probs(&l, &s, &[0.8, 0.1, 0.1], &["ku_Sorani"]);
+        assert!((r[0] - 0.8).abs() < 1e-6 && r[1] == 0.0 && (r[2] - 0.2).abs() < 1e-6, "{r:?}");
     }
 }
 
