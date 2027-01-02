@@ -225,8 +225,17 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
         out.push((a, b));
         from = b as f64 * 0.04;
     }
-    // words a short gap apart touch (no flicker between them in a highlight)
     for i in 1..out.len() {
+        // a word written well after the previous one's end is written later after its sound than `LAG`: it begins
+        // earlier, as far as there is speech
+        if out[i].0 - out[i - 1].1 > 3 {
+            for _ in 0..EARLIER {
+                if voiced(out[i].0 - 1) == Some(true) {
+                    out[i].0 -= 1;
+                }
+            }
+        }
+        // words a short gap apart touch (no flicker between them in a highlight)
         if out[i].0 - out[i - 1].1 <= 3 {
             out[i - 1].1 = out[i].0;
         }
@@ -251,6 +260,10 @@ pub fn heard_until(w: &mut W, t: f64) {
 
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
 const LAG: f64 = 0.32;
+
+/// How much earlier than `LAG` says a word apart from the previous one begins, at most (40 ms frames): measured on
+/// LibriSpeech against forced alignment.
+const EARLIER: usize = 2;
 
 /// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
 /// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
@@ -379,6 +392,21 @@ mod tests {
         // the kept tokens still time the units
         let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
         assert_eq!(u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(), [("哋", 1.6), ("去", 2.0)]);
+    }
+
+    #[test]
+    fn spans_begin_in_the_speech() {
+        // words written at 1.0, 1.6 and 1.64 s, in frames
+        let ws = [1.0, 1.6, 1.64].map(|t| W { w: "a".into(), t, te: t, tw: t, ..W::default() });
+        let at = |voiced: &dyn Fn(i64) -> Option<bool>| {
+            spans(&ws, 0.0, voiced).iter().map(|(a, b)| ((a / 0.04).round() as i64, (b / 0.04).round() as i64)).collect::<Vec<_>>()
+        };
+        // apart from the previous word: two frames earlier; right after it or the first one: as written
+        assert_eq!(at(&|_| Some(true)), [(17, 18), (30, 33), (33, 34)]);
+        // not into silence, and not when the VAD doesn't know
+        assert_eq!(at(&|f| Some(f != 30)), [(17, 18), (31, 33), (33, 34)]);
+        assert_eq!(at(&|f| Some(f != 31)), [(17, 18), (32, 33), (33, 34)]);
+        assert_eq!(at(&|_| None), [(17, 18), (32, 33), (33, 34)]);
     }
 
     #[test]
