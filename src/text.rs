@@ -300,12 +300,15 @@ pub fn is_end(w: &str, lang: &LangInfo) -> bool {
 }
 
 /// Whether a sentence ends at word `j`. Not at a plain `.` when the next word goes on in lower case: that dot
-/// belongs to an ordinal or an abbreviation (German "am 3. und 4. Mai"). Hard stops (? ! … ... ። ፧ 。 । etc.) still
-/// end the sentence even before a lowercase word ("Ready? iPhone"), and Georgian letters have no capitals.
+/// belongs to an ordinal or an abbreviation (German "am 3. und 4. Mai"). Not after a title either ("Dr. Smith").
+/// Hard stops (? ! … ... ። ፧ 。 । etc.) still end the sentence even before a lowercase word ("Ready? iPhone"), and Georgian letters have no capitals.
 pub fn ends_at(ws: &[W], j: usize, lang: &LangInfo) -> bool {
     let Some(w) = ws.get(j) else { return false };
     if !is_end(&w.w, lang) {
         return false;
+    }
+    if j + 1 < ws.len() && crate::session::is_abbrev_dot(&w.w) {
+        return false; // "Dr." before "Smith"
     }
     let stripped = w.w.strip_suffix(['"', '»']).unwrap_or(&w.w);
     let plain_dot = stripped.ends_with('.') && !stripped.ends_with("...");
@@ -545,6 +548,17 @@ mod tests {
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
         assert!(is_end("好的。", &zh) && !is_end("好的！", &ru) && trim_trail("然后，", &zh) == "然后");
+    }
+
+    #[test]
+    fn a_title_does_not_end_a_sentence() {
+        let mk = |s: &str| -> Vec<W> { s.split(' ').map(|w| W { w: w.into(), ..W::default() }).collect() };
+        let en = LangInfo::new("en");
+        for s in ["Dr. Smith", "Mrs. Craig", "Prof. Lee", "St. Petersburg", "U.S. Army"] {
+            assert!(!ends_at(&mk(s), 0, &en), "{s}");
+        }
+        assert!(ends_at(&mk("the Dr."), 1, &en)); // the last word
+        assert!(ends_at(&mk("done. Smith"), 0, &en));
     }
 
     #[test]
