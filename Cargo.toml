@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "tinyasr is a lightweight speech recognition library and collection of quantized INT4 models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly)."
 keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "audio"]
 repository = "https://github.com/dkaraush/tinyasr"
-include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "include/**", "Makefile", "tinyasr.pc.in", "tests/test_c_ffi.c", "Cargo.toml", "README.md", "LICENSE"]
 readme = "README.md"
 
 [lib]
@@ -24,3 +24,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# Opt-in unwinding profile for shared-library (`cdylib`) builds so the C ABI
+# (`c-api`) can catch panics at the FFI boundary without breaking `no_std` or
+# mobile staticlib builds that rely on `panic = "abort"`.
+[profile.release-cdylib]
+inherits = "release"
+panic = "unwind"

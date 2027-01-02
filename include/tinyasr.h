@@ -41,6 +41,10 @@ typedef struct tinyasr_file tinyasr_file;
  * case-insensitively. */
 uint32_t tinyasr_version(void);
 
+/* Last error or caught internal panic on the calling thread (UTF-8, NUL-terminated), valid until the next
+ * tinyasr_* or tinylid_* call on the same thread, or NULL if the last call succeeded (or in no_std builds). */
+const char *tinyasr_last_error(void);
+
 /* Model files from memory (copied): the recognizer (.tzf, int4, uncompressed; with its end-of-turn head, else a
  * sentence ends after 1.6 s of silence) and silero_vad.onnx (v5 or v6). NULL on failure, with the reason in err. */
 tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *vad, size_t vad_len, char *err,

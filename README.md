@@ -27,8 +27,18 @@
 
 ```bash
 cargo build --release --features c-api
-# library will be built at target/release/libtinyasr.a
+# builds target/release/libtinyasr.a (static, panic = "abort", no_std-compatible)
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
+```
+
+To build the shared library (`cdylib` with `SONAME`, `panic = "unwind"`, and `tinyasr_last_error()`), install headers and `pkg-config` metadata (`tinyasr.pc`), and run the C11 FFI test suite:
+
+```bash
+make
+make PREFIX=/usr/local install
+# pkg-config --cflags --libs tinyasr
+# make test-pc
+# make test-c
 ```
 
 ### Models
