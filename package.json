@@ -1,0 +1,10 @@
+{
+  "name": "tinyasr",
+  "lif": {
+    "webapp": "./web/index.html",
+    "web_exports": {
+      "./*.wasm": "./web/*.wasm",
+      "./models/*": "./models/*"
+    }
+  }
+}
