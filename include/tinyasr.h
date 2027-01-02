@@ -132,7 +132,9 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  * reason in err (may be NULL). To choose among several, see tinylid_detect; to change the language, start a new session.
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
  * fastest; streaming text is always greedy). push / finish return a JSON array of events:
- *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9}, ...]}   final words, appended
+ *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9,"conf":0.97}, ...]}   final words, appended
+ *                                      (conf: how sure the model was of the word, 0 to 1: a score to rank words
+ *                                      by, not a calibrated probability)
  *   {"type":"replace","words":[...]}   at finish when tinypar is set: replaces all committed words of the session with full-context paragraphs
  *   {"type":"partial","open":[...],"tail":[...]}   words not final yet (replace the previous partial); in a pause the
  *                                                  end-of-turn head says the speaker goes on after, the last ends "..."
@@ -155,7 +157,7 @@ void tinyasr_session_free(tinyasr_session *s);
 /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
  * piece by piece, with a bounded sliding window (~2-3 MiB RAM even for hour-long recordings).
  * Call tinyasr_file_push with chunks of audio, drain ready pieces with tinyasr_file_next (returns a JSON array of
- * {"text","start","end"} in seconds, or NULL when more audio is needed), then call tinyasr_file_finish and drain
+ * {"text","start","end","conf"} in seconds, or NULL when more audio is needed), then call tinyasr_file_finish and drain
  * tinyasr_file_next until NULL. Returns NULL as tinyasr_session_new does. */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,

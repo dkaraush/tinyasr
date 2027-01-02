@@ -167,7 +167,7 @@ tinyasr_session_free(s);
 | `replace` | replace all the text with `words` (at the end, with `tinypar`) |
 | `eou` | `p` > 0.5: the sentence ended; otherwise the speaker is likely to go on |
 
-Each word is `{"text", "start", "end"}`, with times in seconds. Put a space between words unless a word has `"join": true`.
+Each word is `{"text", "start", "end", "conf"}`, with times in seconds. Put a space between words unless a word has `"join": true`. `conf` is how sure the model was of the word, from 0 to 1: the geometric mean of the probabilities of its tokens with a letter or digit. Use it to rank words (which to show as doubtful, which to check first), with a threshold found on your own recordings: it is not a calibrated probability.
 
 To change the language, start a new session and push the audio recorded so far again.
 
