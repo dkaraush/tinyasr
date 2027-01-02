@@ -66,7 +66,7 @@ impl ContextGraph {
         let score = if score > 0.0 && score.is_finite() { score.min(MAX_CONTEXT_SCORE) } else { DEFAULT_CONTEXT_SCORE };
         let dotted_i = crate::text::is_dotted_i(lang);
         let mut bpe = BpeEncoder::new(pieces, vocabs);
-        bpe.mandarin = is_mandarin(lang);
+        bpe.unspaced = is_unspaced(lang);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &raw in phrases.iter().take(MAX_PHRASES * 2) {
             let hint = normalize_hint(raw, lang);
@@ -259,7 +259,7 @@ struct BpeEncoder<'a> {
     pieces: &'a [String],
     vocabs: Vec<Vec<u32>>, // each sorted by piece text
     vocab_size: usize,
-    mandarin: bool,
+    unspaced: bool,
 }
 
 impl<'a> BpeEncoder<'a> {
@@ -273,19 +273,19 @@ impl<'a> BpeEncoder<'a> {
             ids.sort_unstable_by_key(|&id| (text(id), id));
             ids
         };
-        BpeEncoder { pieces, vocabs: vocabs.iter().map(sorted).collect(), vocab_size: pieces.len().max(1), mandarin: false }
+        BpeEncoder { pieces, vocabs: vocabs.iter().map(sorted).collect(), vocab_size: pieces.len().max(1), unspaced: false }
     }
 
-    /// Encode a single word (prepends SentencePiece `▁`, except pure-Han words in Mandarin)
-    /// in the first vocabulary that has all its characters, or `None`.
+    /// Encode a single word (prepends SentencePiece `▁`, except in Chinese and Japanese to words of only Chinese
+    /// characters and kana) in the first vocabulary that has all its characters, or `None`.
     fn encode_word(&self, word: &str) -> Option<Vec<u32>> {
         // over 200 characters are over the 12 tokens of a phrase anyway, and merging takes the square of the length
         if word.is_empty() || word.chars().nth(200).is_some() {
             return None;
         }
         let mut s = String::with_capacity(word.len() + 3);
-        // Mandarin phrases can occur mid-sentence without a SentencePiece word boundary.
-        if !self.mandarin || !word.chars().all(is_han) {
+        // Chinese and Japanese phrases can occur mid-sentence without a SentencePiece word boundary.
+        if !self.unspaced || !word.chars().all(is_han_or_kana) {
             s.push('▁');
         }
         s.push_str(word);
@@ -330,7 +330,7 @@ pub fn extract_phrases(
     }
     let dotted_i = crate::text::is_dotted_i(lang);
     let mut bpe = BpeEncoder::new(pieces, vocabs);
-    bpe.mandarin = is_mandarin(lang);
+    bpe.unspaced = is_unspaced(lang);
     let mut best: BTreeMap<String, (String, f32)> = BTreeMap::new(); // lower_key -> (display_form, score)
 
     let mut add_cand = |key: String, display: String, score: f32| match best.get_mut(&key) {
@@ -426,12 +426,14 @@ pub fn extract_phrases(
     ranked.into_iter().map(|(display, _)| display).collect()
 }
 
-fn is_mandarin(lang: &str) -> bool {
-    lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("zh"))
+/// Mandarin, Cantonese, Japanese: no spaces between words.
+fn is_unspaced(lang: &str) -> bool {
+    lang.split(['-', '_']).next().is_some_and(|b| ["zh", "yue", "ja"].iter().any(|l| b.eq_ignore_ascii_case(l)))
 }
 
-fn is_han(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+/// A Chinese character (々 too), or kana with its long vowel mark.
+fn is_han_or_kana(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '々' | '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}' | 'ー')
 }
 
 /// Match the Persian vocabulary even when a hint was typed with an Arabic keyboard.
@@ -921,7 +923,7 @@ mod tests {
         let vocabs = [(1..pieces.len() as u32).collect()];
         let mut enc = BpeEncoder::new(&pieces, &vocabs);
         assert_eq!(enc.encode_word("林岚"), Some(vec![1, 2, 3]));
-        enc.mandarin = true;
+        enc.unspaced = true;
         assert_eq!(enc.encode_word("林岚"), Some(vec![2, 3]));
         assert_eq!(enc.encode_word("go"), Some(vec![5]));
         assert_eq!(enc.encode_word("林2"), Some(vec![1, 2, 6]));
@@ -936,7 +938,21 @@ mod tests {
             assert_eq!(first + second + graph.finalize(end), 2.0, "{lang} 臺灣");
         }
 
-        // Non-Mandarin languages keep the leading "▁" boundary.
+        // Cantonese and Japanese write no spaces either, and Japanese words mix in kana
+        let pieces = ["<blk>", "▁", "東", "京", "タ", "ワ", "ー", "の"].map(String::from);
+        let vocabs = [(1..pieces.len() as u32).collect()];
+        for (lang, phrase, ids) in [("yue", "東京", &[2, 3][..]), ("ja", "東京タワー", &[2, 3, 4, 5, 6]), ("ja-Hira", "の", &[7])] {
+            let graph = ContextGraph::from_phrases(&pieces, &vocabs, &[phrase], 1.0, lang).unwrap();
+            let (end, sum) = ids.iter().fold((0, 0.0), |(s, sum), &id| {
+                let (n, d) = graph.step(s, id);
+                (n, sum + d)
+            });
+            assert_eq!(sum + graph.finalize(end), ids.len() as f32, "{lang} {phrase}");
+        }
+
+        // Languages with spaces between words keep the leading "▁" boundary.
+        let pieces = ["<blk>", "▁", "林", "岚"].map(String::from);
+        let vocabs = [(1..pieces.len() as u32).collect()];
         let en = ContextGraph::from_phrases(&pieces, &vocabs, &["林岚"], 1.0, "en").unwrap();
         assert_eq!(en.step(0, 2).1, 0.0);
     }
