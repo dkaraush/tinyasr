@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinyasr-note</title>
+<style>
+:root { --bg:#0f1115; --card:#171a21; --line:#262b36; --text:#e8ecf3; --muted:#9aa3b2; --accent:#4c8bf5; --rec:#d94848; --ok:#2ea043; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,sans-serif; }
+main { max-width:960px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; }
+.badge { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; background:var(--card); border:1px solid var(--line); }
+.badge.rec { background:rgba(217,72,72,.18); border-color:var(--rec); color:#ff8d8d; }
+.badge.fin { background:rgba(76,139,245,.18); border-color:var(--accent); color:#9cc0ff; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+input, select, textarea, button { font:inherit; color:var(--text); background:#101318; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+input[type=text], input[type=password] { min-width:180px; flex:1; }
+button { cursor:pointer; background:#202531; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+button.rec { background:var(--rec); border-color:var(--rec); color:#fff; font-weight:600; }
+button:disabled { opacity:.5; cursor:default; }
+#transcript { min-height:220px; max-height:48vh; overflow:auto; white-space:pre-wrap; font-size:16px; line-height:1.6; padding:12px; background:#0b0d11; border-radius:8px; border:1px solid var(--line); }
+.partial { color:var(--muted); }
+.meta { color:var(--muted); font-size:12px; }
+.err { color:#ff8d8d; font-size:12px; }
+.note-item { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 0; border-bottom:1px solid var(--line); }
+.note-item:last-child { border-bottom:none; }
+pre#noteView { white-space:pre-wrap; background:#0b0d11; padding:12px; border-radius:8px; border:1px solid var(--line); max-height:40vh; overflow:auto; font:13px/1.5 ui-monospace,monospace; }
+audio { width:100%; margin-top:8px; height:36px; }
+details summary { cursor:pointer; font-weight:600; }
+body.live .controls, body.live .notes-card, body.live .settings-card { display:none; }
+body.live #transcript { max-height:80vh; font-size:20px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <strong style="font-size:17px">tinyasr-note</strong>
+      <span id="stateBadge" class="badge">IDLE</span>
+      <span id="timer" class="meta">00:00</span>
+    </div>
+    <div class="meta" id="hwMeta">Mi A2: checking…</div>
+  </header>
+
+  <section class="card controls">
+    <div class="row">
+      <input id="title" type="text" placeholder="Meeting title (optional)">
+      <select id="lang">
+        <option value="auto">Auto (EN / ID)</option>
+        <option value="en">English</option>
+        <option value="id">Bahasa Indonesia</option>
+      </select>
+      <select id="audioMode">
+        <option value="desktop_and_mic">Desktop + Mic (All Voices)</option>
+        <option value="desktop_only">Desktop Audio Only</option>
+        <option value="mic_only">Mic Only</option>
+      </select>
+      <button id="recBtn" class="primary">● Record</button>
+    </div>
+    <div id="errBox" class="err" style="margin-top:8px"></div>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <strong>Live Transcript</strong>
+      <span id="langBadge" class="meta"></span>
+    </div>
+    <div id="transcript"><span class="meta">Press Record on PC to start capturing audio and transcribing on Mi A2.</span></div>
+  </section>
+
+  <section class="card notes-card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <strong>Saved Notes</strong>
+      <button id="refreshNotes">Refresh</button>
+    </div>
+    <div id="notesList" class="meta">No notes yet.</div>
+    <div id="notePreview" hidden style="margin-top:12px">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <strong id="previewName"></strong>
+        <button id="summarizeBtn" class="primary">Summarize with LLM</button>
+      </div>
+      <audio id="noteAudio" controls hidden></audio>
+      <pre id="noteView"></pre>
+    </div>
+  </section>
+
+  <section class="card settings-card">
+    <details>
+      <summary>Settings &amp; OpenAI-Compatible LLM</summary>
+      <div style="display:grid;gap:8px;margin-top:10px">
+        <div class="row">
+          <label class="row"><input id="keepAudio" type="checkbox"> Keep compressed .opus audio</label>
+          <label class="row"><input id="autoSum" type="checkbox"> Auto-summarize after stop</label>
+        </div>
+        <div class="row">
+          <input id="llmBase" type="text" placeholder="Base URL (e.g. https://api.openai.com/v1 or http://localhost:11434/v1)">
+          <input id="llmModel" type="text" placeholder="Model (e.g. gpt-4o-mini)">
+        </div>
+        <div class="row">
+          <input id="llmKey" type="password" placeholder="API Key (leave blank to keep existing)">
+          <button id="saveCfg" class="primary">Save Settings</button>
+        </div>
+        <div class="meta" id="cfgStatus"></div>
+      </div>
+    </details>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+if (location.pathname === "/live") document.body.classList.add("live");
+let curState = "idle", curNote = "", lastNoteFile = "", baseElapsed = 0, stateAtMs = 0;
+
+const fmtTime = s => {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return (h ? String(h).padStart(2,"0")+":" : "") + String(m).padStart(2,"0")+":"+String(x).padStart(2,"0");
+};
+
+function updateClock() {
+  if (curState === "recording") {
+    const t = fmtTime(baseElapsed + (performance.now() - stateAtMs) / 1000);
+    $("timer").textContent = t;
+    document.title = `● REC ${t} — tinyasr-note`;
+  } else if (curState === "finalizing") {
+    document.title = "SAVING… — tinyasr-note";
+  } else {
+    document.title = "tinyasr-note";
+  }
+}
+
+setInterval(() => { if (curState === "recording") updateClock(); }, 1000);
+
+function renderStatus(s) {
+  curState = s.state;
+  baseElapsed = s.elapsed_sec || 0;
+  stateAtMs = performance.now();
+  const b = $("stateBadge");
+  b.className = "badge" + (s.state === "recording" ? " rec" : s.state === "finalizing" ? " fin" : "");
+  b.textContent = s.state.toUpperCase();
+  $("timer").textContent = fmtTime(baseElapsed);
+  updateClock();
+  const btn = $("recBtn");
+  btn.disabled = s.state === "finalizing";
+  btn.className = s.state === "recording" ? "rec" : "primary";
+  btn.textContent = s.state === "recording" ? "■ Stop" : s.state === "finalizing" ? "Saving…" : "● Record";
+  $("langBadge").textContent = s.lang ? `Language: ${s.lang}` : "";
+  const rss = s.worker_rss_kb ? `${(s.worker_rss_kb/1024).toFixed(1)} MB RAM` : "standby";
+  $("hwMeta").textContent = `Mi A2: ${s.adb_serial || "auto"} · ${rss}`;
+  $("errBox").textContent = s.last_error || "";
+
+  const tx = $("transcript");
+  if (s.transcript || s.partial) {
+    tx.innerHTML = "";
+    if (s.transcript) tx.append(document.createTextNode(s.transcript));
+    if (s.partial) {
+      const sp = document.createElement("span");
+      sp.className = "partial";
+      sp.textContent = (s.transcript ? " " : "") + s.partial;
+      tx.append(sp);
+    }
+    tx.scrollTop = tx.scrollHeight;
+  }
+  if (s.last_note_file && s.last_note_file !== lastNoteFile) {
+    lastNoteFile = s.last_note_file;
+    loadNotes();
+  }
+}
+
+$("recBtn").onclick = async () => {
+  $("errBox").textContent = "";
+  const path = curState === "recording" ? "/api/record/stop" : "/api/record/start";
+  const res = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ title: $("title").value, lang: $("lang").value, audio_mode: $("audioMode").value })
+  });
+  const data = await res.json();
+  if (!res.ok) $("errBox").textContent = data.error || "Request failed";
+  else renderStatus(data);
+};
+
+async function loadNotes() {
+  const res = await fetch("/api/notes");
+  const notes = await res.json();
+  const el = $("notesList");
+  if (!Array.isArray(notes) || !notes.length) { el.textContent = "No notes yet."; return; }
+  el.innerHTML = "";
+  for (const n of notes) {
+    const row = document.createElement("div");
+    row.className = "note-item";
+    const info = document.createElement("div");
+    info.innerHTML = `<strong></strong> <span class="meta"></span>`;
+    info.querySelector("strong").textContent = n.title;
+    info.querySelector("span").textContent = `${n.name}${n.has_summary ? " · summarized" : ""}`;
+    const btn = document.createElement("button");
+    btn.textContent = "Open";
+    btn.onclick = () => openNote(n);
+    row.append(info, btn);
+    el.append(row);
+  }
+}
+
+async function openNote(n) {
+  curNote = n.name;
+  $("notePreview").hidden = false;
+  $("previewName").textContent = n.name;
+  const audio = $("noteAudio");
+  if (n.audio_file) { audio.src = "/api/notes/audio/" + encodeURIComponent(n.audio_file); audio.hidden = false; }
+  else { audio.hidden = true; audio.removeAttribute("src"); }
+  const res = await fetch("/api/notes/file/" + encodeURIComponent(n.name));
+  $("noteView").textContent = await res.text();
+}
+
+$("summarizeBtn").onclick = async () => {
+  if (!curNote) return;
+  const btn = $("summarizeBtn");
+  btn.disabled = true; btn.textContent = "Summarizing…";
+  try {
+    const res = await fetch("/api/notes/summarize", {
+      method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ name: curNote })
+    });
+    const data = await res.json();
+    if (!res.ok) alert(data.error || "Summarize failed");
+    else {
+      const txt = await fetch("/api/notes/file/" + encodeURIComponent(curNote));
+      $("noteView").textContent = await txt.text();
+      loadNotes();
+    }
+  } finally { btn.disabled = false; btn.textContent = "Summarize with LLM"; }
+};
+
+async function loadCfg() {
+  const c = await (await fetch("/api/config")).json();
+  $("lang").value = c.default_lang;
+  $("audioMode").value = c.audio_mode;
+  $("keepAudio").checked = c.keep_audio;
+  $("autoSum").checked = c.llm.auto_summarize;
+  $("llmBase").value = c.llm.base_url || "";
+  $("llmModel").value = c.llm.model || "";
+  $("cfgStatus").textContent = c.llm.api_key_set ? `API key saved (${c.llm.api_key_masked})` : "No API key configured";
+}
+
+$("saveCfg").onclick = async () => {
+  const payload = {
+    default_lang: $("lang").value,
+    audio_mode: $("audioMode").value,
+    keep_audio: $("keepAudio").checked,
+    llm: {
+      base_url: $("llmBase").value,
+      model: $("llmModel").value,
+      api_key: $("llmKey").value,
+      auto_summarize: $("autoSum").checked
+    }
+  };
+  const res = await fetch("/api/config", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+  const c = await res.json();
+  if (!res.ok) { $("cfgStatus").textContent = c.error || "Save failed"; return; }
+  $("llmKey").value = "";
+  $("cfgStatus").textContent = "Saved. " + (c.llm.api_key_set ? `API key saved (${c.llm.api_key_masked})` : "No API key");
+};
+
+$("refreshNotes").onclick = loadNotes;
+const es = new EventSource("/api/events");
+es.onmessage = ev => { try { renderStatus(JSON.parse(ev.data)); } catch {} };
+loadCfg();
+loadNotes();
+</script>
+</body>
+</html>
