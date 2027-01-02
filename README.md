@@ -31,6 +31,14 @@ cargo build --release --features c-api
 # include headers are at include/tinyasr.h and include/tinylid.h (language identification)
 ```
 
+A C/C++ program linking the static library also needs the system libraries the Rust standard library uses, for example on Linux:
+
+```bash
+cc main.c -Iinclude target/release/libtinyasr.a -lpthread -lm -ldl -o main
+```
+
+`cargo rustc --release --features c-api --lib --crate-type staticlib -- --print native-static-libs` prints the list for your target (macOS, Android, Windows).
+
 ### Models
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
