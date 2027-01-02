@@ -296,9 +296,10 @@ impl<'a> Tensors<'a> {
             // TZF6 (tinyasr 6): the writing rules "lang.K.units" / "lang.K.ends" / "lang.K.trim" (Chinese: one unit per
             // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word);
             // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
-            // which a version 6 library would ignore
-            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)"),
+            // which a version 6 library would ignore; TZF8 (tinyasr 11): an optional VAD hangover "vad_hangover" (40 ms
+            // frames a turn stays speech after the thresholds say it ended), which a version 10 library would ignore
+            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" | b"TZF8" => (true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -1368,7 +1369,13 @@ pub struct Model {
     /// "vad_off" text settings; default 0.5 / 0.35).
     pub vad_on: f32,
     pub vad_off: f32,
+    /// 40 ms frames that stay speech after the thresholds end it, so breaths and gasps inside a turn do not cut it into
+    /// pieces (TZF8: "vad_hangover" text setting, at most [`VAD_HANGOVER_MAX`]; default 0, no hangover).
+    pub vad_hangover: usize,
 }
+
+/// Largest "vad_hangover" (1 s): sentence ends wait for 1.6-3 s of silence, a hangover near that would hide them.
+pub const VAD_HANGOVER_MAX: usize = 25;
 
 /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
 /// "lang.K.full_stop", "lang.K.quotes", "lang.K.own", "lang.K.syllables"; TZF6: "lang.K.units", "lang.K.ends",
@@ -1782,7 +1789,7 @@ impl Model {
             None
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
-        let (vad_on, vad_off) = vad_thresholds(&w.text)?;
+        let (vad_on, vad_off, vad_hangover) = vad_thresholds(&w.text)?;
         Ok(Model {
             head,
             embed,
@@ -1806,6 +1813,7 @@ impl Model {
             langs,
             vad_on,
             vad_off,
+            vad_hangover,
         })
     }
 
@@ -2725,8 +2733,9 @@ impl<'m> Stream<'m> {
     }
 }
 
-/// Optional per-model VAD hysteresis thresholds (TZF7): `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`.
-fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
+/// Optional per-model VAD settings: hysteresis thresholds `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`
+/// (TZF7), and `"vad_hangover"`, whole 40 ms frames in 0..=[`VAD_HANGOVER_MAX`] (TZF8).
+fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32, usize)> {
     let parse_prob = |k: &str| -> R<Option<f32>> {
         match text.get(k) {
             Some(s) => {
@@ -2741,7 +2750,11 @@ fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
     if vad_off > vad_on {
         return Err(SETTING);
     }
-    Ok((vad_on, vad_off))
+    let vad_hangover = match text.get("vad_hangover") {
+        Some(s) => s.parse::<usize>().ok().filter(|&n| n <= VAD_HANGOVER_MAX).ok_or(SETTING)?,
+        None => 0,
+    };
+    Ok((vad_on, vad_off, vad_hangover))
 }
 
 /// Output frame range `(start, end)` for a Zapformer live chunk, omitting the 2 trailing frames that belong
@@ -2776,10 +2789,17 @@ mod tests {
 
     #[test]
     fn vad_thresholds_parse() {
-        assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.06")])), Ok((0.10, 0.06)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20")])), Ok((0.20, 0.14)));
-        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.0"), ("vad_off", "0.0")])), Ok((0.0, 0.0)));
+        assert_eq!(vad_thresholds(&map(&[])), Ok((0.5, 0.35, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.06")])), Ok((0.10, 0.06, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20")])), Ok((0.20, 0.14, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.0"), ("vad_off", "0.0")])), Ok((0.0, 0.0, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_hangover", "5")])), Ok((0.5, 0.35, 5)));
+        assert_eq!(vad_thresholds(&map(&[("vad_on", "0.20"), ("vad_hangover", "0")])), Ok((0.20, 0.14, 0)));
+        assert_eq!(vad_thresholds(&map(&[("vad_hangover", "25")])), Ok((0.5, 0.35, 25)));
+        assert!(vad_thresholds(&map(&[("vad_hangover", "26")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "-1")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "2.5")])).is_err());
+        assert!(vad_thresholds(&map(&[("vad_hangover", "")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "0.10"), ("vad_off", "0.20")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "-0.1")])).is_err());
         assert!(vad_thresholds(&map(&[("vad_on", "1.5")])).is_err());
