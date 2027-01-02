@@ -83,38 +83,29 @@ pub unsafe extern "C" fn tinylid_set_threads(h: *mut Handle, threads: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_set_parallel_for(h: *mut Handle, f: Option<crate::ffi::ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
     let Some(h) = (unsafe { h.as_mut() }) else { return };
-    #[cfg(feature = "std")]
-    {
-        let Some(f) = f else {
-            h.model.set_threads(1);
-            return;
-        };
-        let user = User(user);
-        h.model.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
-            unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
-                // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
-                let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
-                task(i);
-            }
-            let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
-            // SAFETY: the host's function, with its pointer; it returns only when every task has run.
-            unsafe { f(user.get(), n, tramp, ctx) };
-        });
-    }
-    #[cfg(not(feature = "std"))]
-    let _ = (h, f, user, threads);
+    let Some(f) = f else {
+        h.model.set_parallel_for(1, |_, _| {});
+        return;
+    };
+    let user = User(user);
+    h.model.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
+        unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
+            // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
+            let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
+            task(i);
+        }
+        let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
+        // SAFETY: the host's function, with its pointer; it returns only when every task has run.
+        unsafe { f(user.get(), n, tramp, ctx) };
+    });
 }
 
 /// The host's `user` pointer, handed back to its parallel-for from whichever thread runs a step.
-#[cfg(feature = "std")]
 struct User(*mut core::ffi::c_void);
 // SAFETY: the host promises its parallel-for may be called from any thread (tinylid.h).
-#[cfg(feature = "std")]
 unsafe impl Send for User {}
-#[cfg(feature = "std")]
 unsafe impl Sync for User {}
 
-#[cfg(feature = "std")]
 impl User {
     /// (a method: closures capture the whole wrapper, not its field)
     fn get(&self) -> *mut core::ffi::c_void {
