@@ -709,7 +709,7 @@ mod imp {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::host_sync::{SpinLock, chunks_mut_with, map_with};
 
@@ -730,29 +730,56 @@ mod imp {
         }
     }
 
-    static CUR: SpinLock<Option<Arc<Exec>>> = SpinLock::new(None);
-    // Ensures only one top-level `enter` owns `CUR`, so out-of-order concurrent exits cannot leak a stale `Arc<Exec>`.
-    static ENTERED: AtomicBool = AtomicBool::new(false);
-
-    fn swap(e: Option<Arc<Exec>>) -> Option<Arc<Exec>> {
-        CUR.with(|c| core::mem::replace(c, e))
+    struct Global {
+        exec: Option<Arc<Exec>>,
+        closing: bool,
     }
 
-    /// Puts the previous executor back, also when unwinding.
+    static CUR: SpinLock<Global> = SpinLock::new(Global { exec: None, closing: false });
+    // Ensures only one top-level `enter` owns `CUR`, and waits for any in-flight `run()` call before returning
+    // so a host cannot free `user` data while another thread is still inside the callback.
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Puts the previous executor back unless the owning `enter` is closing, also when unwinding.
     struct Restore(Option<Arc<Exec>>);
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            let _ = swap(self.0.take());
+            let prev = self.0.take();
+            CUR.with(|g| {
+                if !g.closing {
+                    g.exec = prev;
+                }
+            });
         }
     }
 
-    /// Releases top-level ownership of `CUR` on return or unwind.
+    /// Decrements `IN_FLIGHT` after restoring `CUR` so `ReleaseEnter` waits for both.
+    struct EndFlight;
+
+    impl Drop for EndFlight {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Marks `CUR` closing, waits for any in-flight callback to exit, then releases ownership.
     struct ReleaseEnter;
 
     impl Drop for ReleaseEnter {
         fn drop(&mut self) {
-            let _ = swap(None);
+            CUR.with(|g| {
+                g.closing = true;
+                g.exec = None;
+            });
+            while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            CUR.with(|g| {
+                g.closing = false;
+                g.exec = None;
+            });
             ENTERED.store(false, Ordering::Release);
         }
     }
@@ -764,29 +791,47 @@ mod imp {
             return body();
         }
         let _own = ReleaseEnter;
-        let _ = swap(exec.cloned());
+        CUR.with(|g| {
+            g.closing = false;
+            g.exec = exec.cloned();
+        });
         body()
     }
 
     /// Runs `body` on one thread (its steps are not split).
     pub fn serial<R>(body: impl FnOnce() -> R) -> R {
-        let _r = Restore(swap(None));
+        let prev = CUR.with(|g| g.exec.take());
+        let _r = Restore(prev);
         body()
     }
 
     /// Threads the current step may use.
     pub fn threads() -> usize {
-        CUR.with(|c| c.as_ref().map_or(1, |e| e.threads()))
+        CUR.with(|g| if g.closing { 1 } else { g.exec.as_ref().map_or(1, |e| e.threads()) })
     }
 
     /// f(i) for every i in 0..n, on the current executor's threads.
     pub fn run(n: usize, f: &(dyn Fn(usize) + Sync)) {
-        let ex = if n > 1 { CUR.with(|c| c.clone()) } else { None };
-        let Some(ex) = ex.filter(|e| e.threads() > 1) else {
+        let ex = if n > 1 {
+            CUR.with(|g| {
+                if g.closing {
+                    return None;
+                }
+                let ex = g.exec.as_ref().filter(|e| e.threads() > 1).cloned()?;
+                g.exec = None; // tasks run single-threaded inside
+                IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+                Some(ex)
+            })
+        } else {
+            None
+        };
+        let Some(ex) = ex else {
             (0..n).for_each(f);
             return;
         };
-        let _r = Restore(swap(None)); // tasks run single-threaded inside
+        // Drop order: `_r` restores `CUR` (if not closing), then `_flight` decrements `IN_FLIGHT`.
+        let _flight = EndFlight;
+        let _r = Restore(Some(ex.clone()));
         match &*ex {
             Exec::Host(h, _) => h(n, f),
         }
