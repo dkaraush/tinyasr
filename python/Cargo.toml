@@ -1,0 +1,38 @@
+[package]
+name = "tinyasr-python"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Python bindings for tinyasr"
+
+[lib]
+name = "tinyasr"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
+tinyasr_core = { package = "tinyasr", path = ".." }
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "aac",
+    "flac",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "opt-simd",
+    "pcm",
+    "vorbis",
+    "wav",
+    "all-meta",
+] }
+symphonia-opus = "0.1.3"
+
+# Own workspace so the root crate's `panic = "abort"` profile does not apply here:
+# Python extensions must unwind so PyO3 can turn panics into exceptions.
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

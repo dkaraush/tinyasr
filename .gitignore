@@ -1,3 +1,7 @@
 target/
-examples/
+/examples/
 Cargo.lock
+.venv/
+__pycache__/
+.pytest_cache/
+python/python/tinyasr/*.so
