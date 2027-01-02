@@ -473,9 +473,8 @@ fn is_word_mark(c: char) -> bool {
 }
 
 fn clean_token(raw: &str) -> &str {
-    let s = raw.trim_start_matches(|c: char| {
-        matches!(c, '@' | '#' | '(' | '[' | '{' | '"' | '\'' | '«' | '“' | '—' | '–' | '-' | '\u{200C}' | '\u{200D}')
-    });
+    // A combining mark without its letter stays: `is_pronounceable` refuses such a word.
+    let s = raw.trim_start_matches(|c: char| !c.is_alphanumeric() && !is_word_mark(c));
     // Keep trailing combining marks (e.g. Sinhala/Tamil virama) while trimming punctuation
     // and edge joiners (so trailing ZWJ emojis like "TinyASR👨‍💻" strip cleanly).
     s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_word_mark(c))
@@ -608,6 +607,20 @@ mod tests {
         assert_eq!(total(&[10, 20, 30, 40]), 4.0);
         assert_eq!(total(&[10, 20, 30, 50]), 3.0);
         assert_eq!(total(&[10, 20, 9]), 0.0);
+    }
+
+    #[test]
+    fn marks_before_a_word_are_stripped() {
+        let mut pieces: Vec<String> = alloc::vec!["<x>".into(); 13]; // ids 0 (blank) to 12 (<eou>) are not words
+        for c in "▁tinyasr".chars() {
+            if !pieces.iter().any(|p| p.chars().eq([c])) {
+                pieces.push(c.into());
+            }
+        }
+        let vocab = [(13..pieces.len() as u32).collect::<Vec<u32>>()];
+        for raw in ["TinyASR", "🔥TinyASR", "👨\u{200D}💻TinyASR", "„TinyASR“", "‘TinyASR’", "¿TinyASR?", "¡TinyASR!", "•TinyASR", "…TinyASR", "*TinyASR*"] {
+            assert_eq!(extract_phrases(&pieces, &vocab, &[(raw, 1.0)], 8, "en"), ["TinyASR"], "{raw}");
+        }
     }
 
     #[test]
