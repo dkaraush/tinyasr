@@ -24,7 +24,7 @@ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, g
 enum Source<'a> {
     Bytes(&'a [u8]),
     #[cfg(feature = "std")]
-    File(std::fs::File),
+    File(std::fs::File, u64),
 }
 
 impl<'a> Source<'a> {
@@ -36,8 +36,12 @@ impl<'a> Source<'a> {
                 Ok(Cow::Borrowed(b.get(s..e).ok_or(TRUNCATED)?))
             }
             #[cfg(feature = "std")]
-            Source::File(f) => {
+            Source::File(f, file_len) => {
                 use std::io::{Read, Seek, SeekFrom};
+                let end = off.checked_add(len as u64).ok_or(TRUNCATED)?;
+                if end > *file_len {
+                    return Err(TRUNCATED);
+                }
                 f.seek(SeekFrom::Start(off)).map_err(|_| TRUNCATED)?;
                 let mut buf = vec![0u8; len];
                 f.read_exact(&mut buf).map_err(|_| TRUNCATED)?;
@@ -263,7 +267,7 @@ impl<'a> Cursor<'a> {
         match self {
             Cursor::Bytes(b, _) => Source::Bytes(b),
             #[cfg(feature = "std")]
-            Cursor::File(r, _, _) => Source::File(r.into_inner()),
+            Cursor::File(r, _, len) => Source::File(r.into_inner(), len),
         }
     }
 }
@@ -2845,5 +2849,22 @@ mod tests {
         i8_emb.row_into(NO_TOKEN, &mut out);
         assert_eq!(out, vec![0.0, 0.0]);
         assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn file_read_slice_rejects_oversized_range_before_alloc() {
+        let path = std::env::temp_dir().join(format!("tinyasr_slice_bounds_{}.bin", std::process::id()));
+        std::fs::write(&path, b"abcd").unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let mut src = Source::File(f, len);
+
+        assert_eq!(src.read_slice(0, usize::MAX / 2), Err(TRUNCATED));
+        assert_eq!(src.read_slice(2, 4), Err(TRUNCATED));
+        assert_eq!(src.read_slice(u64::MAX, 1), Err(TRUNCATED));
+        assert_eq!(src.read_slice(1, 2).unwrap().as_ref(), b"bc");
+
+        let _ = std::fs::remove_file(&path);
     }
 }
