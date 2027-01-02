@@ -1573,6 +1573,38 @@ fn place(lay: Lay, int4: bool, o: usize, kk: usize) -> (usize, bool) {
     }
 }
 
+/// 8 int4 codes as in the file (4 bytes, the low nibble first, offset by 8) -> 4 bytes: byte i holds code i in its low
+/// nibble and code i + 4 in its high one, two's complement.
+#[inline(always)]
+fn nibbles8(b: [u8; 4]) -> [u8; 4] {
+    let w = u32::from_le_bytes(b) ^ 0x8888_8888; // offset 8 -> two's complement
+    let (even, odd) = (w & 0x0f0f_0f0f, (w >> 4) & 0x0f0f_0f0f); // codes 0, 2, 4, 6 and 1, 3, 5, 7
+    let pair = |v: u32| (v | (v >> 12)) & 0xffff; // codes (0, 4) and (2, 6) each in a byte
+    let apart = |v: u32| (v | (v << 8)) & 0x00ff_00ff;
+    (apart(pair(even)) | (apart(pair(odd)) << 8)).to_le_bytes()
+}
+
+/// 16 int4 codes as in the file -> 8 bytes: byte i holds code i in its low nibble and code i + 8 in its high one.
+#[inline(always)]
+fn nibbles16(b: [u8; 8]) -> [u8; 8] {
+    let w = u64::from_le_bytes(b) ^ 0x8888_8888_8888_8888;
+    let (even, odd) = (w & 0x0f0f_0f0f_0f0f_0f0f, (w >> 4) & 0x0f0f_0f0f_0f0f_0f0f);
+    let pair = |v: u64| (v | (v >> 28)) & 0xffff_ffff;
+    let apart = |v: u64| {
+        let v = (v | (v << 16)) & 0x0000_ffff_0000_ffff;
+        (v | (v << 8)) & 0x00ff_00ff_00ff_00ff
+    };
+    (apart(pair(even)) | (apart(pair(odd)) << 8)).to_le_bytes()
+}
+
+/// One output's codes (`src`, N bytes a step) into its lane of a panel: bytes `lane .. lane + N` of every `step`.
+#[inline(always)]
+fn fill_lane<const N: usize>(panel: &mut [u8], step: usize, lane: usize, src: &[u8], f: impl Fn([u8; N]) -> [u8; N]) {
+    for (d, s) in panel.chunks_exact_mut(step).zip(src.chunks_exact(N)) {
+        d[lane..lane + N].copy_from_slice(&f(s.try_into().unwrap()));
+    }
+}
+
 /// Activations quantized to int8 per row and per group, rows interleaved in pairs (see above).
 struct Act {
     q: Vec<i8>,   // ceil(m / 2) pairs x 2k
@@ -1585,6 +1617,37 @@ impl Quant {
     pub fn new(n: usize, k: usize, group: usize, int4: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
         let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
         Quant::with_layout(n, k, group, int4, lay, code, scale)
+    }
+
+    /// As `new`, from the codes as the file has them, n rows of k (`raw`: int8, or int4 offset by 8, two per byte, low
+    /// nibble first), and their scales (n x k / group): whole words at a time instead of one weight.
+    pub fn from_rows(n: usize, k: usize, group: usize, int4: bool, raw: &[u8], scale: &[f32]) -> Quant {
+        let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
+        Quant::from_rows_as(n, k, group, int4, lay, raw, scale)
+    }
+
+    fn from_rows_as(n: usize, k: usize, group: usize, int4: bool, lay: Lay, raw: &[u8], scale: &[f32]) -> Quant {
+        assert!(n > 0 && group > 0 && group % 16 == 0 && k % group == 0);
+        let wd = lay.width();
+        let row = if int4 { k / 2 } else { k };
+        let (ng, np, pb) = (k / group, n.div_ceil(wd), row * wd);
+        assert!(raw.len() >= n * row && scale.len() >= n * ng);
+        let mut w = vec![0u8; np * pb];
+        let mut s = crate::pool::zeros(np * ng * wd);
+        for j in 0..n {
+            let (jp, o) = (j / wd, j % wd);
+            let (panel, src) = (&mut w[jp * pb..(jp + 1) * pb], &raw[j * row..(j + 1) * row]);
+            match (lay, int4) {
+                (Lay::Dot4, true) => fill_lane(panel, 32, 4 * o, src, nibbles8),
+                (Lay::Dot4, false) => fill_lane::<4>(panel, 32, 4 * o, src, |b| b),
+                (Lay::Pair, true) => fill_lane(panel, 64, 8 * o, src, nibbles16),
+                (Lay::Pair, false) => fill_lane::<8>(panel, 64, 8 * o, src, |b| b),
+            }
+            for (c, v) in scale[j * ng..(j + 1) * ng].iter().enumerate() {
+                s[(jp * ng + c) * wd + o] = v / if int4 { 16.0 } else { 1.0 };
+            }
+        }
+        Quant { n, k, group, int4, lay, w, s }
     }
 
     /// `lay`: the layout of the path that will multiply it.
@@ -5417,6 +5480,27 @@ mod tests {
     fn rnd(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    }
+
+    /// `Quant::from_rows` makes the same bytes as one weight at a time.
+    #[test]
+    fn from_rows_as_with_layout() {
+        let mut seed = 7;
+        for &(n, k, g) in &[(1, 16, 16), (7, 64, 32), (8, 96, 96), (21, 192, 64), (40, 32, 16)] {
+            for int4 in [true, false] {
+                let raw: Vec<u8> = (0..n * if int4 { k / 2 } else { k }).map(|_| (rnd(&mut seed) * 128.0).floor() as i8 as u8).collect();
+                let scale: Vec<f32> = (0..n * k / g).map(|_| rnd(&mut seed)).collect();
+                let code = |j: usize, p: usize| {
+                    let i = j * k + p;
+                    if int4 { (raw[i / 2] >> (i % 2 * 4) & 15) as i8 - 8 } else { raw[i] as i8 }
+                };
+                for lay in [Lay::Pair, Lay::Dot4] {
+                    let a = Quant::from_rows_as(n, k, g, int4, lay, &raw, &scale);
+                    let b = Quant::with_layout(n, k, g, int4, lay, code, |j, c| scale[j * (k / g) + c]);
+                    assert!(a.w == b.w && a.s == b.s, "{n} x {k}, groups of {g}, int4 {int4}, {lay:?}");
+                }
+            }
+        }
     }
 
     /// Every integer kernel this CPU has agrees with the f32 product of the dequantized weights (within int8
