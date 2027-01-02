@@ -1729,13 +1729,13 @@ impl Model {
         // "first_block_all" (TZF5, 2026-11-23, fr-de): 0 = block 0 is the first language's own, not English for every
         // language (the fr-de model has no English block: its de must not write fr pieces); absent or 1: as before
         let first_all = w.cfg.get("first_block_all").is_none_or(|&v| v != 0);
+        let all_own: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).collect();
         let out = (0..n as u32)
             .map(|k| {
                 // shared block + English + the language's own block; a piece with a letter another language owns (ґ:
                 // Ukrainian; TZF6 Chinese: zh owns the Simplified-only characters, zh_tw the Traditional-only ones, so
                 // each code writes one script) only for the languages that own it
-                let mine: BTreeSet<char> = langs[k as usize].own.chars().collect();
-                let theirs: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).filter(|c| !mine.contains(c)).collect();
+                let theirs = other_own_chars(&all_own, &langs[k as usize].own);
                 let first = if first_all || k == 0 { shared + size } else { shared };
                 let mut ids: Vec<u32> = (0..first).collect();
                 if k != 0 {
@@ -2725,6 +2725,11 @@ impl<'m> Stream<'m> {
     }
 }
 
+fn other_own_chars(all_own: &BTreeSet<char>, own: &str) -> BTreeSet<char> {
+    let mine: BTreeSet<char> = own.chars().collect();
+    all_own.difference(&mine).copied().collect()
+}
+
 /// Optional per-model VAD hysteresis thresholds (TZF7): `"vad_on"` / `"vad_off"` in [0, 1], with `vad_off <= vad_on`.
 fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
     let parse_prob = |k: &str| -> R<Option<f32>> {
@@ -2845,5 +2850,14 @@ mod tests {
         i8_emb.row_into(NO_TOKEN, &mut out);
         assert_eq!(out, vec![0.0, 0.0]);
         assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+    }
+
+    #[test]
+    fn other_own_chars_excludes_language_and_shared_letters() {
+        let owns = ["ґє", "єі", ""];
+        let all_own: BTreeSet<char> = owns.iter().flat_map(|s| s.chars()).collect();
+        assert_eq!(other_own_chars(&all_own, owns[0]), ['і'].into_iter().collect());
+        assert_eq!(other_own_chars(&all_own, owns[1]), ['ґ'].into_iter().collect());
+        assert_eq!(other_own_chars(&all_own, owns[2]), all_own);
     }
 }
