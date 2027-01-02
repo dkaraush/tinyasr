@@ -13,9 +13,12 @@ readme = "README.md"
 crate-type = ["rlib", "staticlib"]
 
 [features]
-default = ["std"]
+default = ["std", "avx512"]
 std = []
 c-api = []
+# AVX-512 kernels on x86-64 (used only when the CPU has them, detected at run time). Turn off (default-features = false,
+# features = ["std"]) for a binary with no AVX-512 instruction in it, e.g. to pass a CPU-baseline check.
+avx512 = []
 
 [dependencies]
 
