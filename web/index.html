@@ -467,9 +467,15 @@ function savedLang() {
   try { l = localStorage.getItem("tinyasr.lang"); } catch {}
   return l in MODEL_OF ? l : null;
 }
+// the browser's language as the models name it: "nb-NO" is their "no". The whole code before the "-": of three letters
+// ("fil", "kmr", "yue"), the first two are another language ("fi", "km") or none
+function uiLang() {
+  const l = base(navigator.language || "en");
+  return l === "nb" ? "no" : l;
+}
 function lastLang() {
   const l = savedLang();
-  const ui = (navigator.language || "en").slice(0, 2);
+  const ui = uiLang();
   return l || (ui in MODEL_OF ? ui : "en");
 }
 function saveLang(l) { try { localStorage.setItem("tinyasr.lang", l); } catch {} }
@@ -483,8 +489,7 @@ function fillLangs() {
   if (auto()) return;
   const M = MODELS[+$("model").value], keep = $("lang").value;
   $("lang").innerHTML = M.langs.map(l => `<option value="${l}">${esc(langName(l))}</option>`).join("");
-  const ui = (navigator.language || "en").slice(0, 2);
-  const v = variantOf(M, ui);
+  const v = code(M.file, uiLang());
   $("lang").value = M.langs.includes(keep) ? keep : M.langs.includes(v) ? v : M.langs[0];
 }
 // a variant picked by hand ("uz-Cyrl") is the one auto-detect uses for its language too
