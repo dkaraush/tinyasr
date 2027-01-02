@@ -1,5 +1,5 @@
-//! C ABI (include/tinyasr.h). Results are JSON text owned by the object they came from, valid until the next call
-//! on it.
+//! C ABI (include/tinyasr.h). JSON results are owned by the object until its next call.
+//! Structured results are borrowed during the callback.
 #![allow(unsafe_code)]
 
 use alloc::boxed::Box;
@@ -186,6 +186,100 @@ pub fn events_json(ev: &[Event]) -> String {
     }
     o.push(']');
     o
+}
+
+/// Borrowed views for the duration of one C callback. Only the word descriptors are copied.
+#[repr(C)]
+pub struct CWord {
+    text: *const c_char,
+    length: usize,
+    start: f32,
+    end: f32,
+    join: i32,
+}
+
+#[repr(u32)]
+pub enum CEventKind {
+    Commit = 1,
+    Partial = 2,
+    Replace = 3,
+    Eou = 4,
+}
+
+#[repr(C)]
+pub struct CEvent {
+    kind: CEventKind,
+    words: *const CWord,
+    count: usize,
+    open_count: usize,
+    at: f32,
+    p: f32,
+}
+
+pub type EventCallback = unsafe extern "C" fn(user: *mut core::ffi::c_void, event: *const CEvent);
+
+unsafe fn emit_events(events: &[Event], emit: EventCallback, user: *mut core::ffi::c_void) {
+    let mut words = Vec::new();
+    for event in events {
+        let (kind, first, tail, at, p): (_, &[Word], &[Word], _, _) = match event {
+            Event::Commit(ws) => (CEventKind::Commit, ws, &[], 0.0, 0.0),
+            Event::Partial { open, tail } => (CEventKind::Partial, open, tail, 0.0, 0.0),
+            Event::Replace(ws) => (CEventKind::Replace, ws, &[], 0.0, 0.0),
+            Event::Eou { at, p } => (CEventKind::Eou, &[], &[], *at, *p),
+        };
+        words.clear();
+        words.extend(first.iter().chain(tail).map(|w| CWord {
+            text: w.text.as_ptr().cast(),
+            length: w.text.len(),
+            start: w.start,
+            end: w.end,
+            join: w.join as i32,
+        }));
+        let e = CEvent {
+            open_count: if matches!(kind, CEventKind::Partial) { first.len() } else { 0 },
+            kind,
+            words: if words.is_empty() { core::ptr::null() } else { words.as_ptr() },
+            count: words.len(),
+            at,
+            p,
+        };
+        // SAFETY: the event, descriptors and source strings outlive the synchronous callback.
+        unsafe { emit(user, &e) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_push_events(
+    s: *mut CSession, pcm: *const f32, n: usize, emit: Option<EventCallback>, user: *mut core::ffi::c_void,
+) {
+    // SAFETY: same inputs as tinyasr_session_push, with the caller's callback and user pointer.
+    if let (Some(s), Some(emit)) = (unsafe { s.as_mut() }, emit) {
+        unsafe { emit_events(&s.s.push(samples(pcm, n)), emit, user) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_finish_events(
+    s: *mut CSession, emit: Option<EventCallback>, user: *mut core::ffi::c_void,
+) {
+    // SAFETY: s is null or a live session. The caller supplies the callback and user pointer.
+    if let (Some(s), Some(emit)) = (unsafe { s.as_mut() }, emit) {
+        unsafe { emit_events(&s.s.finish(), emit, user) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_next_event(
+    f: *mut CFile, emit: Option<EventCallback>, user: *mut core::ffi::c_void,
+) -> i32 {
+    // SAFETY: f is null or a live file. The caller supplies the callback and user pointer.
+    if let (Some(f), Some(emit)) = (unsafe { f.as_mut() }, emit) {
+        if let Some(ws) = f.f.next() {
+            unsafe { emit_events(&[Event::Commit(ws)], emit, user) };
+            return 1;
+        }
+    }
+    0
 }
 
 /// Version of the library (its API and the model files it reads).
@@ -622,5 +716,44 @@ mod tests {
             got,
             r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
         );
+    }
+
+    #[test]
+    fn callback_preserves_events() {
+        unsafe extern "C" fn collect(user: *mut core::ffi::c_void, event: *const CEvent) {
+            // SAFETY: user points to the output vector below. Copy the borrowed data during the call.
+            let out = unsafe { &mut *user.cast::<Vec<Event>>() };
+            let e = unsafe { &*event };
+            let mut words = Vec::new();
+            for i in 0..e.count {
+                let w = unsafe { &*e.words.add(i) };
+                let bytes = unsafe { core::slice::from_raw_parts(w.text.cast(), w.length) };
+                words.push(Word {
+                    text: String::from_utf8_lossy(bytes).into_owned(),
+                    start: w.start,
+                    end: w.end,
+                    join: w.join != 0,
+                });
+            }
+            out.push(match e.kind {
+                CEventKind::Commit => Event::Commit(words),
+                CEventKind::Replace => Event::Replace(words),
+                CEventKind::Partial => Event::Partial { tail: words.split_off(e.open_count), open: words },
+                CEventKind::Eou => Event::Eou { at: e.at, p: e.p },
+            });
+        }
+
+        let a = Word { text: "a\0b".into(), start: 0.125, end: 0.375, join: false };
+        let b = Word { text: "字".into(), start: 0.4, end: 0.9, join: true };
+        let events = [
+            Event::Partial { open: vec![a.clone()], tail: vec![b.clone()] },
+            Event::Commit(vec![a.clone(), b.clone()]),
+            Event::Partial { open: vec![], tail: vec![] },
+            Event::Eou { at: 0.9375, p: 0.8765 },
+            Event::Replace(vec![a, b]),
+        ];
+        let mut out = Vec::<Event>::new();
+        unsafe { emit_events(&events, collect, (&mut out as *mut Vec<Event>).cast()) };
+        assert_eq!(out, events);
     }
 }

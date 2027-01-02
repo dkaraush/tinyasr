@@ -170,6 +170,41 @@ float tinyasr_file_progress(const tinyasr_file *f); /* 0..1 of audio pushed so f
 float tinyasr_file_position(const tinyasr_file *f); /* decoded position in seconds; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
 
+/* Structured results, as an alternative to JSON. Each callback runs synchronously on the calling thread.
+ * The event, its words and their text are borrowed only until the callback returns. Copy any data you keep.
+ * Do not re-enter or free the session, file or its models from a callback. NULL object or callback: no work. */
+typedef struct tinyasr_word {
+    const char *text; /* length bytes of UTF-8, not NUL-terminated */
+    size_t length;
+    float start, end; /* seconds from the start of the audio */
+    int32_t join;     /* nonzero: no space before this word */
+} tinyasr_word;
+
+enum {
+    TINYASR_EVENT_COMMIT = 1,
+    TINYASR_EVENT_PARTIAL = 2,
+    TINYASR_EVENT_REPLACE = 3,
+    TINYASR_EVENT_EOU = 4
+};
+
+typedef struct tinyasr_event {
+    uint32_t kind;             /* TINYASR_EVENT_* */
+    const tinyasr_word *words; /* NULL when count is zero */
+    size_t count;
+    size_t open_count;         /* partial: first open_count words are open, the rest are tail */
+    float at, p;               /* eou: time in seconds and end-of-turn probability */
+} tinyasr_event;
+
+typedef void (*tinyasr_event_callback)(void *user, const tinyasr_event *event);
+
+/* Same sequence of events as tinyasr_session_push / finish, one callback per event (possibly none). */
+void tinyasr_session_push_events(tinyasr_session *s, const float *pcm, size_t n, tinyasr_event_callback emit, void *user);
+void tinyasr_session_finish_events(tinyasr_session *s, tinyasr_event_callback emit, void *user);
+
+/* Like tinyasr_file_next, consume one ready piece. Returns 1 after one commit callback, 0 otherwise.
+ * Drain until 0 after each tinyasr_file_push and again after tinyasr_file_finish. */
+int32_t tinyasr_file_next_event(tinyasr_file *f, tinyasr_event_callback emit, void *user);
+
 #ifdef __cplusplus
 }
 #endif
