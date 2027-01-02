@@ -352,7 +352,7 @@ pub fn extract_phrases(
         while cap > 0 && !text.is_char_boundary(cap) {
             cap -= 1;
         }
-        let text = &text[..cap];
+        let text = &*space_wide_marks(&text[..cap]);
         let is_title = src_weight >= 1.8;
         let mut prev_sent_end = true;
         let mut prev_title_word: Option<(String, usize)> = None;
@@ -481,6 +481,24 @@ fn clean_token(raw: &str) -> &str {
     s.trim_end_matches(|c: char| !c.is_alphanumeric() && !is_word_mark(c))
 }
 
+/// Chinese and Japanese write no space after punctuation: `刘慈欣：三体` is two words. Puts the spaces in (the marks
+/// stay, `clean_token` takes them off). These marks are never part of a link or an email address.
+fn space_wide_marks(s: &str) -> Cow<'_, str> {
+    let mark = |c| matches!(c, '，' | '。' | '、' | '；' | '：' | '？' | '！' | '（' | '）' | '「' | '」' | '『' | '』' | '《' | '》' | '〈' | '〉' | '【' | '】' | '・' | '｜');
+    if !s.contains(mark) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for c in s.chars() {
+        if mark(c) {
+            out.extend([' ', c, ' ']);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn is_pronounceable(s: &str) -> bool {
     if s.chars().next().is_some_and(|c| is_word_mark(c) || matches!(c, '\u{200C}' | '\u{200D}')) {
         return false;
@@ -589,6 +607,22 @@ mod tests {
         // Partial match cut off at EOF: 10 -> 20 -> finalize (must refund to exact 0.0!)
         let total_eof_partial = pd1 + pd2 + cg.finalize(p2);
         assert!(total_eof_partial.abs() < 1e-5, "expected 0.0 at EOF, got {total_eof_partial}");
+    }
+
+    #[test]
+    fn words_between_chinese_marks_are_found() {
+        let mut pieces: Vec<String> = alloc::vec!["<x>".into(); 13]; // ids 0 (blank) to 12 (<eou>) are not words
+        for c in "▁刘慈欣新书发布诺兰导演来了".chars() {
+            if !pieces.iter().any(|p| p.chars().eq([c])) {
+                pieces.push(c.into());
+            }
+        }
+        let vocab = [(13..pieces.len() as u32).collect::<Vec<u32>>()];
+        for text in ["刘慈欣：新书发布", "《刘慈欣》新书发布", "刘慈欣，新书发布。", "【刘慈欣】新书发布！"] {
+            let mut got = extract_phrases(&pieces, &vocab, &[(text, 1.0)], 8, "zh-Hans");
+            got.sort();
+            assert_eq!(got, ["刘慈欣", "新书发布"], "{text}");
+        }
     }
 
     /// A phrase inside a longer one keeps its bonus when the longer one is abandoned; no token is counted twice.
