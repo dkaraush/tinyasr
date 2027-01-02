@@ -2296,6 +2296,10 @@ impl Model {
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
         let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
+        // the newest advanced hypotheses: a token's durations put the same text on several frames, and its decoder state
+        // is the same on all of them
+        const MAX_SEEN: usize = 32;
+        let mut seen: Vec<Hyp> = Vec::new();
         buckets[0] = self.start_beam(lang);
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
@@ -2315,10 +2319,19 @@ impl Model {
                 }
                 cur.truncate(keep);
                 {  // decoder step for the survivors only, as one batch
+                    let mut new: Vec<&mut Hyp> = Vec::with_capacity(beam);
+                    for h in cur.iter_mut().filter(|h| h.pending) {
+                        h.pending = false;
+                        match seen.iter().rev().find(|s| same(s, h)) {
+                            Some(s) => h.dec = s.dec.clone(),
+                            None => new.push(h),
+                        }
+                    }
                     pend.clear();
-                    pend.extend(cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
-                    let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
-                    self.advance_batch(&mut decs, &pend, &mut ihc);
+                    pend.extend(new.iter().map(|h| h.toks.last().unwrap().id));
+                    self.advance_batch(&mut new.iter_mut().map(|h| &mut h.dec).collect::<Vec<_>>(), &pend, &mut ihc);
+                    seen.extend(new.iter().map(|h| (**h).clone()));
+                    seen.drain(..seen.len().saturating_sub(MAX_SEEN));
                 }
                 let mut stay: Vec<Hyp> = Vec::new(); // zero-duration tokens: same frame, next round
                 let nh = cur.len();
