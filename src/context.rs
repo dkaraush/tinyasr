@@ -358,7 +358,10 @@ pub fn extract_phrases(
         let mut prev_title_word: Option<(String, usize)> = None;
 
         for raw in text.split_whitespace() {
-            let ends_sent = raw.ends_with(['.', '!', '?', '…', '\n']);
+            // a new line starts a sentence too, and a closing quote or bracket can follow the mark
+            let after = &text[raw.as_ptr().addr() - text.as_ptr().addr() + raw.len()..];
+            let ends_sent = raw.trim_end_matches(['"', '\'', '»', '”', '“', '’', ')', ']']).ends_with(['.', '!', '?', '…', '։'])
+                || after.chars().take_while(|c| c.is_whitespace()).any(|c| c == '\n');
             let hint = normalize_hint(raw, lang);
             let cleaned = clean_token(&hint);
             let char_len = cleaned.chars().count();
@@ -565,6 +568,24 @@ fn title_case(s: &str, dotted_i: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a capital inside a sentence tells a name: the first word of a line or sentence has one anyway.
+    #[test]
+    fn first_word_of_a_line_is_not_a_name() {
+        let mut pieces: Vec<String> = alloc::vec!["<x>".into(); 13]; // ids 0 (blank) to 12 (<eou>) are not words
+        for c in "▁abcdefghijklmnopqrstuvwxyz".chars() {
+            if !pieces.iter().any(|p| p.chars().eq([c])) {
+                pieces.push(c.into());
+            }
+        }
+        let vocab = [(13..pieces.len() as u32).collect::<Vec<u32>>()];
+        // without the bonus for a name, `Zyxwv` ranks higher (its pieces come later in the vocabulary)
+        let first = |text: &str| extract_phrases(&pieces, &vocab, &[(text, 1.0)], 1, "en").pop();
+        assert_eq!(first("see Abcde now. Zyxwv"), Some("Abcde".into()));
+        for text in ["see Abcde now\nZyxwv", "see Abcde now \r\n Zyxwv", "see Abcde \"now.\" Zyxwv", "see Abcde (now!) Zyxwv"] {
+            assert_eq!(first(text), Some("Abcde".into()), "{text:?}");
+        }
+    }
 
     #[test]
     fn aho_corasick_complete_and_partial_refund() {
