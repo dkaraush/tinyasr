@@ -1,0 +1,12 @@
+# The 32-bit ARM kernels are NEON assembly, and Rust's armv7 targets leave NEON off
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.armv7-unknown-linux-gnueabihf]
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.armv7-unknown-linux-musleabihf]
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.armv7-alpine-linux-musleabihf]
+rustflags = ["-C", "target-feature=+neon"]

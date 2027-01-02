@@ -93,15 +93,18 @@ impl Vad {
     /// Speech probability of the next 512 samples.
     pub fn chunk(&self, st: &mut VadState, x: &[f32]) -> f32 {
         assert_eq!(x.len(), CHUNK);
-        // context + chunk, reflect-padded by 64 on the right
+        // context + chunk, reflect-padded by 64 on the right; sanitize non-finite/huge samples so
+        // NaN/Inf cannot permanently poison the LSTM hidden state
         let n = CTX + CHUNK;
         let mut a = vec![0.0; n + 64];
         a[..CTX].copy_from_slice(&st.ctx);
-        a[CTX..n].copy_from_slice(x);
+        for (dst, &v) in a[CTX..n].iter_mut().zip(x) {
+            *dst = if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 };
+        }
         for i in 0..64 {
             a[n + i] = a[n - 2 - i];
         }
-        st.ctx.copy_from_slice(&x[CHUNK - CTX..]);
+        st.ctx.copy_from_slice(&a[n - CTX..n]);
         // STFT magnitudes: 4 frames x 129 bins (time-major)
         let t = (a.len() - 256) / 128 + 1;
         let mut frames = vec![0.0; t * 256];

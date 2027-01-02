@@ -120,8 +120,8 @@ async function instantiate(m, name) {
 // session logic (streaming pass, re-decodes, Silero VAD, end of turn) is in the library; this only moves bytes and JSON.
 let x = null;
 const models = {};  // file -> tinyasr_models pointer
-const BEAM = 1;  // beam width of the full-context pass (0: the library's default, 4; 1: greedy): greedy, beam 4 is ~20% slower in wasm
-let S = 0, M = 0;
+const BEAM = 0;  // beam width of the full-context pass (0: the library's default, 4; 1: greedy)
+let S = 0, M = 0, G = 0;
 function put(b) { const p = x.tinyasr_alloc(b.length); mem().set(b, p); return [p, b.length]; }
 function cstr(s) { return put(new TextEncoder().encode(s + "\0")); }
 function free([p, n]) { x.tinyasr_dealloc(p, n); }
@@ -160,8 +160,9 @@ function create(make, lang) {
 const newSession = lang => create((l, err, n) => x.tinyasr_session_new(M, l, x.tinyasr_clock(), BEAM, 0, err, n), lang);
 function stop() {
   if (!S) return;
-  postMessage({ type: "events", ev: JSON.parse(str(x.tinyasr_session_finish(S))) });
-  x.tinyasr_session_free(S); S = 0;
+  const s = S; S = 0;
+  try { postMessage({ type: "events", gen: G, ev: JSON.parse(str(x.tinyasr_session_finish(s))) }); }
+  finally { x.tinyasr_session_free(s); }
 }
 
 onmessage = async ev => {
@@ -178,44 +179,50 @@ onmessage = async ev => {
       postMessage({ type: "loaded", file: m.file, ms: performance.now() - t });
     } else if (m.type === "start") {
       stop();
+      G = m.gen;
       M = models[m.file];
       S = newSession(m.lang);
     } else if (m.type === "replay") {
       // auto-detect switched the language: the old session is dropped (no events), a new one hears the recording so far
       if (S) { x.tinyasr_session_free(S); S = 0; }
+      G = m.gen;
       M = models[m.file];
       S = newSession(m.lang);
       const ev = [];
       for (const c of m.chunks) ev.push(...JSON.parse(str(withPcm(c, p => x.tinyasr_session_push(S, p, c.length)))));
-      postMessage({ type: "events", reset: true, ev });
+      postMessage({ type: "events", gen: G, reset: true, ev });
       if (m.finish) stop();
     } else if (m.type === "audio") {
-      if (S) postMessage({ type: "events", ev: JSON.parse(str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)))) });
+      if (S && m.gen === G) postMessage({ type: "events", gen: G, ev: JSON.parse(str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)))) });
     } else if (m.type === "stop") {
-      stop(); postMessage({ type: "stopped" });
+      stop(); postMessage({ type: "stopped", gen: m.gen });
     } else if (m.type === "file") {
       stop();
+      G = m.gen;
       const t = performance.now();
       const totalSec = m.x.length / 16000;
       const f = create((l, err, n) => x.tinyasr_file_new(models[m.file], l, BEAM, err, n), m.lang);
       const drain = () => {
         for (let r; (r = x.tinyasr_file_next(f));) {
-          postMessage({ type: "events", ev: [{ type: "commit", words: JSON.parse(str(r)) }] });
-          postMessage({ type: "progress", done: totalSec > 0 ? Math.min(1, x.tinyasr_file_position(f) / totalSec) : 1, lang: str(x.tinyasr_file_lang(f)) });
+          postMessage({ type: "events", gen: G, ev: [{ type: "commit", words: JSON.parse(str(r)) }] });
+          postMessage({ type: "progress", gen: G, done: totalSec > 0 ? Math.min(1, x.tinyasr_file_position(f) / totalSec) : 1, lang: str(x.tinyasr_file_lang(f)) });
         }
       };
-      for (let off = 0; off < m.x.length; off += 80000) {
-        const ch = m.x.subarray(off, Math.min(off + 80000, m.x.length));
-        withPcm(ch, p => x.tinyasr_file_push(f, p, ch.length));
+      try {
+        for (let off = 0; off < m.x.length; off += 80000) {
+          const ch = m.x.subarray(off, Math.min(off + 80000, m.x.length));
+          withPcm(ch, p => x.tinyasr_file_push(f, p, ch.length));
+          drain();
+        }
+        x.tinyasr_file_finish(f);
         drain();
+        const lang = str(x.tinyasr_file_lang(f));
+        postMessage({ type: "filedone", gen: G, rtf: (performance.now() - t) / 1000 / totalSec, lang });
+      } finally {
+        x.tinyasr_file_free(f);
       }
-      x.tinyasr_file_finish(f);
-      drain();
-      const lang = str(x.tinyasr_file_lang(f));
-      x.tinyasr_file_free(f);
-      postMessage({ type: "filedone", rtf: (performance.now() - t) / 1000 / totalSec, lang });
     }
-  } catch (err) { postMessage({ type: "error", text: String(err && err.stack || err) }); }
+  } catch (err) { postMessage({ type: "error", request: m.type, file: m.file, gen: m.gen ?? G, text: String(err && err.stack || err) }); }
 };
 </script>
 
@@ -275,9 +282,11 @@ const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", 
 // models next to the page (repository root: models/); downloaded on first use. They're stored gzip-compressed
 // (name.gz, unpacked here); a plain file of the name is used when there's no .gz. mb: the download (gzip) size
 const BASE = "../models/";
-// langs: what the page offers; English only in en-ru-uk (the other models still write English words said inside their speech)
+// langs: what the page offers (the other models still write English words said inside their speech)
 const MODELS = [
-  { file: "en-ru-uk.tzf", name: "English, Russian, Ukrainian", langs: ["en", "ru", "uk"], mb: 33.4 },
+  // English v11 (TZF8, tinyasr 11: Zapformer + embedded PnC transformer + EOU head v2; en-US/CA/GB/AU)
+  { file: "en.tzf", name: "English", langs: ["en-US", "en-CA", "en-GB", "en-AU"], mb: 35.4 },
+  { file: "en-ru-uk.tzf", name: "Russian, Ukrainian", langs: ["ru", "uk"], mb: 33.4 },
   { file: "en-es-it-pt.tzf", name: "Spanish, Italian, Portuguese", langs: ["es", "it", "pt"], mb: 32.2 },
   { file: "uz.tzf", name: "Uzbek", langs: ["uz-Latn", "uz-Latin-Russian", "uz-Cyrl"], mb: 34.2 },
   // Persian v2 (TZF7, tinyasr 9: Zapformer c6 NO LSTM, ZWNJ-preserving + colloquial Neyshekar + native English code-switching)
@@ -364,12 +373,17 @@ async function gunzip(buf) {
   return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
 const NAMES = { en: "English", ru: "Русский", uk: "Українська", es: "Español", it: "Italiano", pt: "Português", uz: "Oʻzbekcha", fa: "فارسی", km: "ខ្មែរ", ar: "العربية", id: "Bahasa Indonesia", ms: "Bahasa Melayu", fr: "Français", de: "Deutsch", zh: "中文", tr: "Türkçe", az: "Azərbaycan dili", hi: "हिन्दी", mr: "मराठी", ur: "اردو", pl: "Polski", cs: "Čeština", sk: "Slovenčina", bg: "Български", sr: "Српски", sr_latn: "Srpski (Latinica)", hr: "Hrvatski", bs: "Bosanski", sl: "Slovenščina", mk: "Македонски", gu: "ગુજરાતી", bn: "বাংলা", pa: "ਪੰਜਾਬੀ", si: "සිංහල", or: "ଓଡ଼ିଆ", as: "অসমীয়া", ta: "தமிழ்", te: "తెలుగు", kn: "ಕನ್ನಡ", ml: "മലയാളം", hu: "Magyar", fi: "Suomi", et: "Eesti", ro: "Română", sq: "Shqip", el: "Ελληνικά", ka: "ქართული", hy: "Հայերեն", yue: "廣東話", lt: "Lietuvių", lv: "Latviešu", ku: "Kurdî", kmr: "Kurmancî", ckb: "کوردیی ناوەندی", tt: "Татарча", ba: "Башҡортса", mn: "Монгол", tg: "Тоҷикӣ", tk: "Türkmençe", am: "አማርኛ", be: "Беларуская" };
-// Auto-detect: the model each language is recognized with (en, ru: the en-ru-uk model). tinylid v14 (60 classes, 2026-11-23)
+// Auto-detect: the model each language is recognized with. tinylid (models/tinylid.bin.gz)
 // knows Indonesian and Malay (-> id-ms.tzf: one model for both, so tinylid's id/ms mix-ups stay inside it and the code picks
 // the spelling), French and German (-> fr-de.tzf), Mandarin (zh -> zh.tzf, Simplified unless the Traditional variant was
-// picked; Cantonese, yue, has no model yet), Turkish and Azerbaijani (-> tr-az.tzf), Hindi, Marathi, and Urdu (-> hi-mr-ur.tzf); Arabic is not here yet, so its model is chosen from the model list
+// picked) and Cantonese (yue -> yue.tzf), Turkish and Azerbaijani (-> tr-az.tzf), Hindi, Marathi, and Urdu (-> hi-mr-ur.tzf),
+// and Arabic (-> ar.tzf)
 
-const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4, id: MODELS.findIndex(m => m.file === "id-ms.tzf"), ms: MODELS.findIndex(m => m.file === "id-ms.tzf"),
+const MODEL_OF = { en: MODELS.findIndex(m => m.file === "en.tzf"), ru: MODELS.findIndex(m => m.file === "en-ru-uk.tzf"), uk: MODELS.findIndex(m => m.file === "en-ru-uk.tzf"),
+  es: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"), it: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"), pt: MODELS.findIndex(m => m.file === "en-es-it-pt.tzf"),
+  uz: MODELS.findIndex(m => m.file === "uz.tzf"), fa: MODELS.findIndex(m => m.file === "fa.tzf"), km: MODELS.findIndex(m => m.file === "en-km.tzf"),
+  ar: MODELS.findIndex(m => m.file === "ar.tzf"),
+  id: MODELS.findIndex(m => m.file === "id-ms.tzf"), ms: MODELS.findIndex(m => m.file === "id-ms.tzf"),
   fr: MODELS.findIndex(m => m.file === "fr-de.tzf"), de: MODELS.findIndex(m => m.file === "fr-de.tzf"),
   zh: MODELS.findIndex(m => m.file === "zh.tzf"),
   tr: MODELS.findIndex(m => m.file === "tr-az.tzf"), az: MODELS.findIndex(m => m.file === "tr-az.tzf"),
@@ -385,7 +399,9 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   ja: MODELS.findIndex(m => m.file === "ja.tzf"),
   he: MODELS.findIndex(m => m.file === "he.tzf"),
   kk: MODELS.findIndex(m => m.file === "kk-ky.tzf"), ky: MODELS.findIndex(m => m.file === "kk-ky.tzf"),
-  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), bn: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
+  th: MODELS.findIndex(m => m.file === "th-lo.tzf"), lo: MODELS.findIndex(m => m.file === "th-lo.tzf"),
+  my: MODELS.findIndex(m => m.file === "my.tzf"),
+  gu: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   pa: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), si: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   or: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"), as: MODELS.findIndex(m => m.file === "gu-bn-pa-si-or-as.tzf"),
   ta: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"), te: MODELS.findIndex(m => m.file === "ta-te-kn-ml.tzf"),
@@ -395,12 +411,17 @@ const MODEL_OF = { en: 0, ru: 0, uk: 0, es: 1, it: 1, pt: 1, uz: 2, fa: 3, km: 4
   ro: MODELS.findIndex(m => m.file === "ro-sq.tzf"), sq: MODELS.findIndex(m => m.file === "ro-sq.tzf"),
   el: MODELS.findIndex(m => m.file === "el.tzf"),
   ka: MODELS.findIndex(m => m.file === "ka-hy.tzf"), hy: MODELS.findIndex(m => m.file === "ka-hy.tzf"),
+  yue: MODELS.findIndex(m => m.file === "yue.tzf"),
   lt: MODELS.findIndex(m => m.file === "lt-lv.tzf"), lv: MODELS.findIndex(m => m.file === "lt-lv.tzf"),
   kmr: MODELS.findIndex(m => m.file === "ku.tzf"), ckb: MODELS.findIndex(m => m.file === "ku.tzf"), ku: MODELS.findIndex(m => m.file === "ku.tzf"),
+  "ku-Kurmanji": MODELS.findIndex(m => m.file === "ku.tzf"), "ku-Sorani": MODELS.findIndex(m => m.file === "ku.tzf"),
   tt: MODELS.findIndex(m => m.file === "tt-ba.tzf"), ba: MODELS.findIndex(m => m.file === "tt-ba.tzf"),
   mn: MODELS.findIndex(m => m.file === "mn.tzf"),
   tg: MODELS.findIndex(m => m.file === "tg.tzf"),
-  tk: MODELS.findIndex(m => m.file === "tk.tzf") };
+  tk: MODELS.findIndex(m => m.file === "tk.tzf"),
+  am: MODELS.findIndex(m => m.file === "am.tzf"),
+  be: MODELS.findIndex(m => m.file === "be.tzf"),
+  bn: MODELS.findIndex(m => m.file === "bn.tzf") };
 // tinylid runs once the speech heard so far (pauses not counted) is this long; its top language counts when this sure.
 // Later checks hear more and can still correct an earlier verdict (a short window is often unsure or wrong).
 const LID_AT = [[1, 0.85], [2, 0.75], [5, 0.6], [10, 0.6], [20, 0.6]];
@@ -453,7 +474,7 @@ function lastLang() {
 }
 function saveLang(l) { try { localStorage.setItem("tinyasr.lang", l); } catch {} }
 
-let worker, recording = null, recAudio = [], fileMode = false, ready = false;
+let worker, recording = null, recAudio = [], fileMode = false, ready = false, gen = 0;
 let paras = [[]], frozen = [], openW = [], tail = [];  // frozen words, per recording (paragraph)
 const loaded = {}, loading = {};
 
@@ -505,7 +526,14 @@ function getModel(i) {
   const M = MODELS[i];
   if (loaded[M.file]) return Promise.resolve();
   if (loading[M.file]) return loading[M.file].p;
-  let done; const p = new Promise(r => done = r); loading[M.file] = { p, done };
+  let resolve, reject;
+  const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+  const entry = {
+    p,
+    resolve: () => { if (loading[M.file] === entry) delete loading[M.file]; resolve(); },
+    reject: err => { if (loading[M.file] === entry) delete loading[M.file]; reject(err); },
+  };
+  loading[M.file] = entry;
   (async () => {
     const dl = $("dl"); dl.hidden = false;
     const show = (a, b) => dl.innerHTML = `Downloading the ${esc(M.name)} model… <progress value="${a}" max="${b || 1}"></progress> ${(a / 1e6).toFixed(1)} / ${(b / 1e6).toFixed(1)} MB`;
@@ -517,7 +545,10 @@ function getModel(i) {
       dl.innerHTML = `Loading the ${esc(M.name)} model…`;
       const buf = await gunzip(await new Blob(parts).arrayBuffer());
       worker.postMessage({ type: "model", file: M.file, buf }, [buf]);
-    } catch (err) { dl.innerHTML = `Could not download ${esc(BASE + M.file)}: ${esc(err.message)}`; }
+    } catch (err) {
+      dl.innerHTML = `Could not download ${esc(BASE + M.file)}: ${esc(err.message)}`;
+      entry.reject(err);
+    }
   })();
   return p;
 }
@@ -552,7 +583,14 @@ let paraSrc = [null];  // each paragraph's audio (a recording's WAV, a file): cl
 function newPara() { if (paras[paras.length - 1].length) { paras.push([]); paraSrc.push(null); } }
 function clearText() {
   if (recording?.rec) recording.rec.cleared = true;
-  paraSrc.forEach(u => u && u.startsWith("blob:") && u !== $("player").src && URL.revokeObjectURL(u));
+  gen++;
+  const pl = $("player"), curSrc = pl.getAttribute("src") || pl.src;
+  pl.pause();
+  const urls = new Set(paraSrc);
+  if (curSrc) urls.add(curSrc);
+  urls.forEach(u => u && u.startsWith("blob:") && URL.revokeObjectURL(u));
+  pl.removeAttribute("src"); pl.load(); delete pl.dataset.p; pl.style.display = "none";
+  recAudio = []; $("save").hidden = true;
   paras = [[]]; paraSrc = [null]; openW = []; tail = []; renderFrozen(); show();
 }
 
@@ -560,13 +598,23 @@ let rtfHint = "";
 function onWorker(ev) {
   const m = ev.data;
   if (m.type === "ready") {
-    ready = true; ["mic", "model", "lang", "clear", "file"].forEach(id => $(id).disabled = false);
+    ready = true; busy(false);
     status(`Ready${m.threads > 1 ? ` (${m.threads} threads)` : ""}. The speech model downloads when you first use it (about 31 MB).`);
   } else if (m.type === "loaded") {
-    loaded[m.file] = true; $("dl").hidden = true; loading[m.file].done();
+    loaded[m.file] = true;
+    loading[m.file]?.resolve();
+    if (!Object.keys(loading).length) $("dl").hidden = true;
   } else if (m.type === "error") {
-    status("Error: " + esc(m.text));
+    if (m.request === "model") {
+      loading[m.file]?.reject(new Error(m.text));
+      if (!Object.keys(loading).length) $("dl").hidden = true;
+    } else {
+      if (m.request === "file" && m.gen === gen) { busy(false); $("file").value = ""; }
+      else if (m.request === "stop" && m.gen === gen && !recording && !fileMode) { busy(false); }
+      status("Error: " + esc(m.text));
+    }
   } else if (m.type === "events") {
+    if (m.gen !== gen) return;
     if (m.reset) { paras[paras.length - 1].length = 0; openW = []; tail = []; renderFrozen(); }  // in place: rec.para stays this array
     for (const e of m.ev) {
       if (e.type === "commit") {
@@ -577,13 +625,21 @@ function onWorker(ev) {
     }
     show();
   } else if (m.type === "progress") {
+    if (m.gen !== gen) return;
     status(`Transcribing… <progress value="${m.done}" max="1"></progress> ${(100 * m.done).toFixed(0)}%`);
+  } else if (m.type === "stopped") {
+    if (m.gen === gen && !recording && !fileMode) {
+      busy(false);
+      if ($("st").textContent === "Finishing…") status("Stopped.");
+    }
   } else if (m.type === "filedone") {
+    if (m.gen !== gen) return;
     status(`Done (${esc(langName(m.lang))}): ${(1 / m.rtf).toFixed(1)}× faster than real time on this device. Click a word to play from it.`);
+    $("file").value = "";
     busy(false);
   }
 }
-function busy(b) { ["mic", "model", "lang", "file"].forEach(id => $(id).disabled = b); }
+function busy(b) { ["mic", "model", "lang", "clear", "file"].forEach(id => $(id).disabled = b); }
 // the language to recognize in: always one (picked by hand, or the last one tinylid was sure of)
 const theLang = () => auto() ? lastLang() : $("lang").value;
 
@@ -663,18 +719,22 @@ function showLid(r, sec, minP) {
 $("model").onchange = fillLangs;
 $("mic").onclick = async () => {
   if (recording) { stopMic(); return; }
-  fileMode = false; $("player").style.display = "none"; $("save").hidden = true;
+  fileMode = false; $("player").pause(); $("player").style.display = "none"; $("save").hidden = true;
   const startLang = auto() ? lastLang() : null;
   const mi = auto() ? MODEL_OF[startLang] : +$("model").value;
   busy(true);
   try {
     if (!loaded[MODELS[mi].file]) status("Downloading the model…");
     await getModel(mi);
+  } catch (err) { busy(false); status("Could not load the model: " + esc(err.message)); return; }
+  try {
     recAudio = [];
     newPara();  // a new recording, a new paragraph
-    const rec = { lang: startLang, file: MODELS[mi].file, step: 0, busy: false, done: false, para: paras[paras.length - 1] };
+    const g = ++gen;
+    const rec = { gen: g, lang: startLang, file: MODELS[mi].file, step: 0, busy: false, done: false, para: paras[paras.length - 1] };
     let peak = 0, heard = 0, raw = true;
     const onChunk = x => {
+      if (recording?.rec !== rec) return;
       for (const v of x) peak = Math.max(peak, Math.abs(v));
       heard += x.length;
       // 2 s of (near) zeros from the raw microphone: some setups only deliver sound with the browser's own processing
@@ -690,12 +750,12 @@ $("mic").onclick = async () => {
           status(`No sound from the microphone "${esc(t?.label || "default")}" (${st.sampleRate || recording.ctx.sampleRate} Hz, peak ${peak ? (20 * Math.log10(peak)).toFixed(0) + " dBFS" : "exactly 0"}): it may be muted, or not the input you speak into.`);
         }
       }
-      recAudio.push(x.slice()); worker.postMessage({ type: "audio", x }, [x.buffer]);
+      recAudio.push(x.slice()); worker.postMessage({ type: "audio", gen: g, x }, [x.buffer]);
       if (auto()) autoStep(rec);
     };
-    const { stream, ctx } = await openMic(true, onChunk);
-    worker.postMessage({ type: "start", file: MODELS[mi].file, lang: code(MODELS[mi].file, startLang || theLang()) });
-    recording = { stream, ctx, rec };
+    const { stream, ctx, node } = await openMic(true, onChunk);
+    worker.postMessage({ type: "start", gen: g, file: MODELS[mi].file, lang: code(MODELS[mi].file, startLang || theLang()) });
+    recording = { stream, ctx, node, rec };
     $("mic").disabled = false; $("mic").textContent = "■ Stop"; $("mic").classList.add("on");
     status(auto() ? `Listening… (${esc(langName(startLang))}, detecting the language)` : "Listening…");
   } catch (err) { busy(false); status("Microphone: " + esc(err.message)); }
@@ -710,6 +770,7 @@ function autoStep(rec) {
   const x = new Float32Array(n); let k = 0; for (const c of recAudio) { x.set(c, k); k += c.length; }
   verdict(x, sec, minP).then(r => {
     rec.busy = false;
+    if (rec.done || rec.gen !== gen || rec.cleared) return;
     if (r !== undefined) rec.step++;  // that much speech heard: the next check waits for more
     if (!r) return;
     if (!r.sure) return;  // not sure: keep going (the next check hears more; at Stop the likeliest may be taken)
@@ -718,12 +779,12 @@ function autoStep(rec) {
       return;
     }
     if (r.lang === rec.lang) {
+      rec.switchSeq = (rec.switchSeq || 0) + 1;
       rec.confirmed = true; saveLang(r.lang);
       if (recording?.rec === rec) status(`Listening… ${esc(langName(r.lang))} (detected, ${Math.round(100 * r.p)}%)`);
       return;
     }
     if (rec.confirmed && r.p < 0.8) return;  // a confirmed language moves only on a clearly surer answer (no ru/uk flip-flop)
-    saveLang(r.lang); rec.confirmed = true;
     switchTo(rec, r);
   });
 }
@@ -735,11 +796,11 @@ async function finalCheck(rec) {
   const sec = speechOnly(x).length / 16000;
   if (sec < 0.5 || sec > 30) return;  // long recordings: the checks while recording decided (or the language stays)
   const r = await verdict(x, sec, 0.6);
-  if (!r) return;
+  if (!r || rec.gen !== gen || rec.cleared || fileMode || recording) return;
   if (r.sure) {
     if (!(r.lang in MODEL_OF)) return;
-    saveLang(r.lang);
-    if (r.lang !== rec.lang) switchTo(rec, r);
+    if (r.lang === rec.lang) { rec.switchSeq = (rec.switchSeq || 0) + 1; rec.confirmed = true; saveLang(r.lang); return; }
+    switchTo(rec, r);
     return;
   }
   // not sure (a short phrase, or noise): tinylid's likeliest language, unless that is little more than a guess (see
@@ -748,13 +809,20 @@ async function finalCheck(rec) {
   if (t && t.p >= LID_MOVE && t.lang !== rec.lang) switchTo(rec, t, false);
 }
 async function switchTo(rec, r, sure = true) {
+  const seq = rec.switchSeq = (rec.switchSeq || 0) + 1;
   const mi = MODEL_OF[r.lang];
   if (recording?.rec === rec) status(`Listening… switching to ${esc(langName(r.lang))} (${Math.round(100 * r.p)}%)${loaded[MODELS[mi].file] ? "" : ", downloading its model"}`);
-  await getModel(mi);
-  if ((recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
+  try { await getModel(mi); }
+  catch (err) {
+    if (rec.switchSeq === seq && rec.gen === gen && (recording?.rec === rec || (!recording && !fileMode && !rec.cleared && paras[paras.length - 1] === rec.para)))
+      status("Error: " + esc(err.message));
+    return;
+  }
+  if (rec.switchSeq !== seq || rec.gen !== gen || (recording && recording.rec !== rec) || fileMode || rec.cleared || (rec.done && paras[paras.length - 1] !== rec.para)) return;  // something newer started meanwhile
   rec.lang = r.lang; rec.file = MODELS[mi].file;
+  if (sure) { saveLang(r.lang); rec.confirmed = true; }
   const live = recording?.rec === rec;
-  worker.postMessage({ type: "replay", file: rec.file, lang: code(rec.file, r.lang), chunks: recAudio.map(c => c.slice()), finish: !live });
+  worker.postMessage({ type: "replay", gen: rec.gen, file: rec.file, lang: code(rec.file, r.lang), chunks: recAudio.map(c => c.slice()), finish: !live });
   const what = `${esc(langName(r.lang))} (${sure ? "detected" : "likeliest, not sure"}, ${Math.round(100 * r.p)}%)`;
   status(live ? `Listening… ${what}` : `Done: ${what}`);
 }
@@ -763,34 +831,48 @@ async function switchTo(rec, r, sure = true) {
 // raw: without the browser's echo cancellation / noise suppression / gain control (the model was trained on raw audio).
 async function openMic(raw, onChunk) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: raw ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true });
-  const ctx = new AudioContext();
-  const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.t=0;this.p=0;this.q=0;this.o=[]}
+  let ctx, node, modUrl;
+  try {
+    ctx = new AudioContext();
+    const proc = `class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.t=0;this.p=0;this.q=0;this.o=[]}
 process(i){const c=i[0][0];if(!c)return true;const r=this.r,n=c.length,x=new Float32Array(n);
 for(let j=0;j<n;j++){const a=j>0?c[j-1]:this.p,b=c[j],d=j+1<n?c[j+1]:c[j];x[j]=r>=2?(a+b+d)/3:b}
 let t=this.t;while(t<n-1){const k=Math.floor(t),f=t-k,a=k<0?this.q:x[k];this.o.push(a+(x[k+1]-a)*f);t+=r}
 this.t=t-n;this.p=c[n-1];this.q=x[n-1];
 if(this.o.length>=640){const o=Float32Array.from(this.o);this.o=[];this.port.postMessage(o,[o.buffer])}return true}}
 registerProcessor("p",P)`;
-  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([proc], { type: "text/javascript" })));
-  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, "p");
-  node.port.onmessage = ev => onChunk(ev.data);
-  src.connect(node);
-  if (ctx.state === "suspended") await ctx.resume();
-  return { stream, ctx };
+    modUrl = URL.createObjectURL(new Blob([proc], { type: "text/javascript" }));
+    await ctx.audioWorklet.addModule(modUrl);
+    const src = ctx.createMediaStreamSource(stream);
+    node = new AudioWorkletNode(ctx, "p");
+    node.port.onmessage = ev => onChunk(ev.data);
+    src.connect(node);
+    if (ctx.state === "suspended") await ctx.resume();
+    return { stream, ctx, node };
+  } catch (err) {
+    if (node) node.port.onmessage = null;
+    stream.getTracks().forEach(t => t.stop());
+    ctx?.close().catch(() => {});
+    throw err;
+  } finally {
+    if (modUrl) URL.revokeObjectURL(modUrl);
+  }
 }
-function closeMic(m) { m.stream.getTracks().forEach(t => t.stop()); m.ctx.close(); }
+function closeMic(m) { if (m.node) m.node.port.onmessage = null; m.stream.getTracks().forEach(t => t.stop()); m.ctx.close().catch(() => {}); }
 function stopMic() {
   const r = recording; recording = null;
   if (r.rec) r.rec.done = true;
   closeMic(r);
   if (auto() && r.rec && !r.rec.cleared) finalCheck(r.rec);
-  worker.postMessage({ type: "stop" });
-  $("mic").textContent = "● Record"; $("mic").classList.remove("on"); busy(false);
-  status("Stopped.");
+  busy(true);
+  worker.postMessage({ type: "stop", gen: r.rec?.gen ?? gen });
+  $("mic").textContent = "● Record"; $("mic").classList.remove("on");
+  status("Finishing…");
   $("save").hidden = !recAudio.length;
   // the recording becomes playable: click a word to hear it from there, words light up as it plays
   const pi = r.rec ? paras.indexOf(r.rec.para) : -1;
   if (recAudio.length && pi >= 0) {
+    if (paraSrc[pi]?.startsWith("blob:")) URL.revokeObjectURL(paraSrc[pi]);
     paraSrc[pi] = URL.createObjectURL(wav(recAudio));
     const pl = $("player"); pl.src = paraSrc[pi]; pl.dataset.p = String(pi); pl.style.display = "block"; pl.style.height = "54px"; pl.style.background = "transparent";
     renderFrozen(); show();
@@ -808,6 +890,7 @@ function wav(chunks) {
   return new Blob([b], { type: "audio/wav" });
 }
 $("save").onclick = () => {
+  if (!recAudio.length) return;
   const a = document.createElement("a"), d = new Date();
   a.href = URL.createObjectURL(wav(recAudio));
   a.download = `tinyasr-${d.toISOString().slice(0, 19).replace(/[T:]/g, "-")}.wav`;
@@ -815,18 +898,21 @@ $("save").onclick = () => {
 };
 
 async function transcribeFile(f) {
-  if (!ready) return;
+  // A drop can stop an active recording, but must respect the disabled picker otherwise.
+  if (!ready || ($("file").disabled && !recording)) return;
   if (recording) stopMic();
-  fileMode = true; clearText(); $("save").hidden = true;
-  const pl = $("player"); pl.src = URL.createObjectURL(f); pl.style.display = "block"; pl.dataset.p = "0";
-  paraSrc[0] = pl.src;
-  const video = f.type.startsWith("video");
-  pl.style.height = video ? "" : "54px"; pl.style.background = video ? "#000" : "transparent";
   busy(true);
   try {
+    fileMode = true; clearText();
+    const g = gen;
+    const pl = $("player"); pl.src = URL.createObjectURL(f); pl.style.display = "block"; pl.dataset.p = "0";
+    paraSrc[0] = pl.src;
+    const video = f.type.startsWith("video");
+    pl.style.height = video ? "" : "54px"; pl.style.background = video ? "#000" : "transparent";
     const mi = +$("model").value;
     status(`Decoding ${esc(f.name)}…`);
-    const tmp = new AudioContext(), dec = await tmp.decodeAudioData(await f.arrayBuffer()); tmp.close();
+    const buf = await f.arrayBuffer(), tmp = new AudioContext();
+    const dec = await tmp.decodeAudioData(buf).finally(() => tmp.close().catch(() => {}));
     const off = new OfflineAudioContext(1, Math.ceil(dec.duration * 16000), 16000);
     const s = off.createBufferSource(); s.buffer = dec; s.connect(off.destination); s.start();
     const x = (await off.startRendering()).getChannelData(0).slice();
@@ -855,10 +941,10 @@ async function transcribeFile(f) {
       await getModel(mi2);
     } else await getModel(mi);
     status("Transcribing…");
-    worker.postMessage({ type: "file", file, x, lang: code(file, L) }, [x.buffer]);
-  } catch (err) { busy(false); status("Could not decode the file: " + esc(err.message)); }
+    worker.postMessage({ type: "file", gen: g, file, x, lang: code(file, L) }, [x.buffer]);
+  } catch (err) { busy(false); $("file").value = ""; status("Could not transcribe the file: " + esc(err.message)); }
 }
-$("file").onchange = () => $("file").files[0] && transcribeFile($("file").files[0]);
+$("file").onchange = () => { const f = $("file").files[0]; $("file").value = ""; if (f) transcribeFile(f); };
 document.addEventListener("dragover", ev => ev.preventDefault());
 document.addEventListener("drop", ev => { ev.preventDefault(); ev.dataTransfer.files[0] && transcribeFile(ev.dataTransfer.files[0]); });
 $("clear").onclick = clearText;

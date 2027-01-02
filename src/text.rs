@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::{LangInfo, Token, Units};
+use crate::tinypar::starts_lowercase;
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
 /// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
@@ -46,6 +47,76 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     }
     out.retain(|w| !w.w.is_empty());
     out
+}
+
+/// A letter of a script written without spaces between words: Thai, Lao, Myanmar, Khmer, and [`wide`] without Hangul.
+fn unspaced(c: char) -> bool {
+    let spaced = matches!(c, '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}');
+    c.is_alphabetic() && (matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}') || wide(c) && !spaced)
+}
+
+/// A vowel or tone sign of such a script: written after its consonant, never first.
+fn sign(c: char) -> bool {
+    matches!(c, '\u{0E30}'..='\u{0E3A}' | '\u{0E45}'..='\u{0E4E}' | '\u{0EB0}'..='\u{0EBD}' | '\u{0EC6}'..='\u{0ECE}'
+        | '\u{102B}'..='\u{103E}' | '\u{1056}'..='\u{1059}' | '\u{105E}'..='\u{1060}' | '\u{1062}'..='\u{1064}'
+        | '\u{1067}'..='\u{106D}' | '\u{1071}'..='\u{1074}' | '\u{1082}'..='\u{108D}' | '\u{17B4}'..='\u{17D3}')
+}
+
+/// The words that start at `t0` (s) or later: what is left of a re-decode without its left context. In a script
+/// written without spaces a "word" can be a whole phrase that starts in the left context and goes on after it: that
+/// one is cut at its first token from `t0` on, instead of being dropped with everything it says after `t0`.
+pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
+    let cut = |w: W| {
+        if w.t >= t0 {
+            return Some(w);
+        }
+        let opening = |c: char| matches!(c, '«' | '“' | '「' | '『' | '《' | '(' | '（' | '"');
+        let &(b, t) = w.ts.iter().find(|&&(b, t)| {
+            let (p, c) = (w.w[..b].chars().next_back(), w.w[b..].chars().find(|&c| !opening(c)));
+            let after_unspaced = p.is_some_and(|p| {
+                unspaced(p) || (!p.is_alphanumeric() && w.w[..b].chars().rev().find(|c| c.is_alphanumeric()).is_some_and(unspaced))
+            });
+            t >= t0
+                && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || after_unspaced))
+                && p != Some('\u{17D2}') // a Khmer subscript follows
+        })?;
+        let ts = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
+        Some(W { w: w.w[b..].into(), t, ts, join: true, ..w })
+    };
+    ws.into_iter().filter_map(cut).collect()
+}
+
+/// Split a word at `split_byte` (a strict interior token boundary present in `w.ts`) into `(head, tail)`.
+/// Both halves remain word-level `W`s with full token timestamp tables; `tail.join` is `true` so no space is inserted
+/// between the committed prefix and the remaining suffix.
+pub(crate) fn split_word(w: &W, split_byte: usize) -> Option<(W, W)> {
+    if split_byte == 0 || split_byte >= w.w.len() || !w.w.is_char_boundary(split_byte) {
+        return None;
+    }
+    let idx = w.ts.iter().rposition(|&(o, _)| o == split_byte)?;
+    let head_ts: Vec<(usize, f64)> = w.ts[..idx].iter().copied().filter(|&(o, _)| o < split_byte).collect();
+    if head_ts.is_empty() {
+        return None;
+    }
+    let tail_ts: Vec<(usize, f64)> = w.ts[idx..].iter().filter_map(|&(o, t)| o.checked_sub(split_byte).map(|o| (o, t))).collect();
+    let head_w = &w.w[..split_byte];
+    let tail_w = &w.w[split_byte..];
+    let last_alnum_t = |s: &str, ts: &[(usize, f64)], fallback: f64| {
+        ts.iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, &(o, t))| {
+                let end = ts.get(i + 1).map_or(s.len(), |&(next_o, _)| next_o);
+                s.get(o..end)?.chars().any(char::is_alphanumeric).then_some(t)
+            })
+            .unwrap_or(fallback)
+    };
+    let (head_t, head_te) = (head_ts[0].1, head_ts.last()?.1);
+    let (tail_t, tail_te) = (tail_ts[0].1, tail_ts.last()?.1);
+    Some((
+        W { w: head_w.into(), t: head_t, te: head_te, tw: last_alnum_t(head_w, &head_ts, head_t), lp: w.lp, ts: head_ts, join: w.join },
+        W { w: tail_w.into(), t: tail_t, te: tail_te, tw: last_alnum_t(tail_w, &tail_ts, tail_t), lp: w.lp, ts: tail_ts, join: true },
+    ))
 }
 
 /// Timed units inside words, as the model file says for the language ([`Units`]): whole words; one per character
@@ -219,11 +290,26 @@ pub fn heard_until(w: &mut W, t: f64) {
 /// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
 const LAG: f64 = 0.32;
 
-/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
-/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
+/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟, Bengali and Punjabi ।, Burmese ။, Armenian ։, Japanese 。,
+/// Ethiopic ። ፧) or one of the language's own ends from the model file ("lang.K.ends", Chinese 。？！),
+/// optionally followed by a closing quote.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
     let w = w.strip_suffix(['"', '»']).unwrap_or(w);
-    w.ends_with(['.', '?', '!', '…', '។', '؟']) || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
+    w.ends_with(['.', '?', '!', '…', '។', '؟', '।', '။', '։', '。', '።', '፧'])
+        || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
+}
+
+/// Whether a sentence ends at word `j`. Not at a plain `.` when the next word goes on in lower case: that dot
+/// belongs to an ordinal or an abbreviation (German "am 3. und 4. Mai"). Hard stops (? ! … ... ። ፧ 。 । etc.) still
+/// end the sentence even before a lowercase word ("Ready? iPhone"), and Georgian letters have no capitals.
+pub fn ends_at(ws: &[W], j: usize, lang: &LangInfo) -> bool {
+    let Some(w) = ws.get(j) else { return false };
+    if !is_end(&w.w, lang) {
+        return false;
+    }
+    let stripped = w.w.strip_suffix(['"', '»']).unwrap_or(&w.w);
+    let plain_dot = stripped.ends_with('.') && !stripped.ends_with("...");
+    !(plain_dot && ws.get(j + 1).is_some_and(|n| starts_lowercase(&n.w)))
 }
 
 /// The full stop a sentence gets when the model wrote none (the language's, from the model file).
@@ -240,18 +326,57 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
-/// Chinese ，、；：).
+/// Without trailing , ; : — – - (Persian ، ؛, Ethiopic ፣ ፤ ፥ ፦ ፡) or the language's own marks from the model file
+/// ("lang.K.trim", Chinese ，、；：).
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
-    w.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c))
+    w.trim_end_matches(|c: char| {
+        matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛' | '፣' | '፤' | '፥' | '፦' | '፡')
+            || lang.trim.contains(c)
+    })
 }
 
-/// The first letter in upper case (not after a digit: "20th").
-pub fn cap(w: &str) -> String {
+/// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see [`lower`], [`upper`]).
+pub fn is_dotted_i(lang: &str) -> bool {
+    lang.split(['-', '_']).next().is_some_and(|b| b.eq_ignore_ascii_case("tr") || b.eq_ignore_ascii_case("az"))
+}
+
+/// `c` in lower case. `dotted_i` (Turkish, Azerbaijani; [`is_dotted_i`]): İ -> i and I -> ı. Unicode's default
+/// makes "i\u{307}" of İ, which no model piece writes, and i of I.
+pub fn lower(c: char, dotted_i: bool, out: &mut String) {
+    match c {
+        'İ' if dotted_i => out.push('i'),
+        'I' if dotted_i => out.push('ı'),
+        c => out.extend(c.to_lowercase()),
+    }
+}
+
+/// `c` in upper case. `dotted_i`: i -> İ (ı -> I is Unicode's default).
+pub fn upper(c: char, dotted_i: bool, out: &mut String) {
+    match c {
+        'i' if dotted_i => out.push('İ'),
+        c => out.extend(c.to_uppercase()),
+    }
+}
+
+/// A Georgian letter. Unicode calls it lower case, but Georgian has no capitals: its "upper case" (Mtavruli) is only for
+/// text set all in capitals, never for the first letter of a sentence.
+pub fn georgian(c: char) -> bool {
+    matches!(c, '\u{10D0}'..='\u{10FF}')
+}
+
+/// The first letter in upper case (not after a digit: "20th"; not in Georgian, which has no capitals). Of a letter that
+/// becomes several only the first is a capital: Armenian և -> Եւ.
+pub fn cap(w: &str, lang: &LangInfo) -> String {
     match w.char_indices().find(|(_, c)| c.is_alphanumeric()) {
-        Some((i, c)) if c.is_alphabetic() => {
+        Some((i, c)) if c.is_alphabetic() && !georgian(c) => {
             let mut s = String::from(&w[..i]);
-            s.extend(c.to_uppercase());
+            if c == 'i' && lang.dotted_i() {
+                s.push('İ');
+            } else {
+                let mut up = c.to_uppercase();
+                s.extend(up.next());
+                s.extend(up.flat_map(char::to_lowercase));
+            }
             s.push_str(&w[i + c.len_utf8()..]);
             s
         }
@@ -324,6 +449,73 @@ mod tests {
     }
 
     #[test]
+    fn since_cuts_an_unspaced_phrase() {
+        // token starts at 1.0, 1.6, 2.0 s
+        let w = |p: [&str; 3]| W {
+            w: p.concat(), t: 1.0, te: 2.0, tw: 2.0,
+            ts: alloc::vec![(0, 1.0), (p[0].len(), 1.6), (p[0].len() + p[1].len(), 2.0)], ..W::default()
+        };
+        let left = |p, t0| since(alloc::vec![w(p)], t0).pop().map(|w| (w.w, w.t, w.join));
+        // the phrase goes on after the cut: only what was said before it goes
+        assert_eq!(left(["แล้ว", "ลูก", "เห็บ"], 1.5), Some(("ลูกเห็บ".into(), 1.6, true)));
+        assert_eq!(left(["我", "哋", "去"], 1.9), Some(("去".into(), 2.0, true)));
+        // whole, or all of it before the cut
+        assert_eq!(left(["我", "哋", "去"], 0.9), Some(("我哋去".into(), 1.0, false)));
+        assert_eq!(left(["我", "哋", "去"], 2.1), None);
+        // never starts with a vowel sign or punctuation
+        assert_eq!(left(["ก", "ิน", "ข้าว"], 1.5), Some(("ข้าว".into(), 2.0, true)));
+        assert_eq!(left(["我", "哋", "。"], 1.9), None);
+        // words written with spaces are dropped whole, as before
+        assert_eq!(left(["spa", "zier", "en"], 1.5), None);
+        assert_eq!(left(["안", "녕", "하"], 1.5), None);
+        // the kept tokens still time the units
+        let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
+        assert_eq!(u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(), [("哋", 1.6), ("去", 2.0)]);
+    }
+
+    #[test]
+    fn since_keeps_latin_and_opening_quote_after_unspaced_and_guards_coeng() {
+        let mk = |parts: &[(&str, f64)]| {
+            let mut w = String::new();
+            let mut ts = Vec::new();
+            for &(p, t) in parts {
+                ts.push((w.len(), t));
+                w.push_str(p);
+            }
+            let (t, te) = (parts[0].1, parts.last().unwrap().1);
+            W { w, t, te, tw: te, ts, ..W::default() }
+        };
+        // Latin/digit run after Chinese punctuation stays intact; mid-Latin token is not split.
+        let zh = mk(&[("今天", 8.8), ("，", 9.2), ("ASR", 11.2), ("2", 11.6), ("版", 12.0), ("。", 12.04)]);
+        let cut = since(alloc::vec![zh.clone()], 10.18).pop().unwrap();
+        assert_eq!((cut.w.as_str(), cut.t, cut.join), ("ASR2版。", 11.2, true));
+        let mid_latin = since(alloc::vec![zh], 11.4).pop().unwrap();
+        assert_eq!(mid_latin.w, "版。");
+        // Opening quote on next unspaced unit is preserved across cut.
+        let quoted = mk(&[("今天", 8.8), ("，", 9.2), ("“重", 11.2), ("点”", 11.6)]);
+        let qcut = since(alloc::vec![quoted], 10.18).pop().unwrap();
+        assert_eq!((qcut.w.as_str(), qcut.t, qcut.join), ("“重点”", 11.2, true));
+        // Spaced-script words with punctuation are still dropped whole.
+        let en = mk(&[("well", 1.0), ("-", 1.2), ("known", 2.0)]);
+        assert!(since(alloc::vec![en], 1.5).is_empty());
+        // Khmer combining vowel sign + coeng subscript are never split mid-cluster.
+        let km = mk(&[("ក", 1.0), ("ា", 1.1), ("្", 1.4), ("រ", 1.6), ("គា", 2.0)]);
+        let km_cut = since(alloc::vec![km], 1.5).pop().unwrap();
+        assert_eq!((km_cut.w.as_str(), km_cut.t), ("គា", 2.0));
+        // Khmer vowel sign before Latin run still allows cutting at the Latin run.
+        let km_lat = mk(&[("ក", 1.0), ("ា", 1.1), ("ABC", 2.0)]);
+        let km_lat_cut = since(alloc::vec![km_lat], 1.5).pop().unwrap();
+        assert_eq!((km_lat_cut.w.as_str(), km_lat_cut.t), ("ABC", 2.0));
+        // split_word preserves unit boundaries and rejects non-token / edge offsets.
+        let (head, tail) = split_word(&mk(&[("今天", 8.8), ("，", 9.2), ("ASR", 11.2), ("2", 11.6)]), "今天，".len()).unwrap();
+        assert_eq!((head.w.as_str(), head.t, head.te, head.tw, head.join), ("今天，", 8.8, 9.2, 8.8, false));
+        assert_eq!((tail.w.as_str(), tail.t, tail.te, tail.tw, tail.join), ("ASR2", 11.2, 11.6, 11.6, true));
+        assert!(split_word(&head, 3).is_none()); // inside 2-char token "今天"
+        assert!(split_word(&head, 0).is_none());
+        assert!(split_word(&head, head.w.len()).is_none());
+    }
+
+    #[test]
     fn quotes() {
         assert_eq!(bq("Проект «Кто сверху"), "Проект Кто сверху");
         assert_eq!(bq("Фильм Одиссея» собрал"), "Фильм Одиссея собрал");
@@ -334,13 +526,78 @@ mod tests {
 
     #[test]
     fn caps() {
-        assert_eq!(cap("20th"), "20th");
-        assert_eq!(cap("«привет»"), "«Привет»");
         let ru = LangInfo::new("ru");
+        assert_eq!(cap("20th", &ru), "20th");
+        assert_eq!(cap("«привет»", &ru), "«Привет»");
+        let ka = LangInfo::new("ka");
+        assert_eq!(cap("გამარჯობა", &ka), "გამარჯობა"); // not "Გამარჯობა" (Mtavruli)
+        let hy = LangInfo::new("hy");
+        assert_eq!((cap("և", &hy).as_str(), cap("բարև", &hy).as_str()), ("Եւ", "Բարև")); // not "ԵՒ"
+        for (code, w) in [("tr", "İyi"), ("az", "İyi"), ("en", "Iyi")] {
+            assert_eq!(cap("iyi", &LangInfo::new(code)), w, "{code}");
+        }
+        assert_eq!(cap("istanbul", &LangInfo::new("tr")), "İstanbul");
+        assert_eq!(cap("istanbul", &LangInfo::new("az")), "İstanbul");
+        assert_eq!(cap("istanbul", &LangInfo::new("en")), "Istanbul");
+        assert_eq!(cap("ışık", &LangInfo::new("tr")), "Işık");
         assert!(is_end("конец.»", &ru) && is_end("да?", &ru) && !is_end("так,", &ru));
         let mut zh = LangInfo::new("zh");
         zh.ends = "。？！".into();
         zh.trim = "，、；：".into();
-        assert!(is_end("好的。", &zh) && !is_end("好的。", &ru) && trim_trail("然后，", &zh) == "然后");
+        assert!(is_end("好的。", &zh) && !is_end("好的！", &ru) && trim_trail("然后，", &zh) == "然后");
+    }
+
+    #[test]
+    fn own_full_stops() {
+        // written by the models of these languages, whose files name no "lang.K.ends"
+        for (code, w) in [("bn", "ভালো।"), ("pa", "ਹੈ।"), ("my", "တယ်။"), ("hy", "է։"), ("ja", "です。")] {
+            let lang = LangInfo::new(code);
+            assert!(is_end(w, &lang), "{code}");
+        }
+    }
+
+    #[test]
+    fn ethiopic_punctuation() {
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        assert!(is_end("ይችላል።", &am));
+        assert!(is_end("ምንድን፧", &am));
+        assert!(is_end("ይችላል።»", &am));
+        assert!(!is_end("ከእንጨት፣", &am));
+        assert!(!is_end("ነገር፤", &am));
+        assert_eq!(trim_trail("ከእንጨት፣", &am), "ከእንጨት");
+        assert_eq!(trim_trail("ነገር፤", &am), "ነገር");
+        assert_eq!(trim_trail("ቃል፥", &am), "ቃል");
+        assert_eq!(trim_trail("ርዕስ፦", &am), "ርዕስ");
+        assert_eq!(trim_trail("ቃል፡", &am), "ቃል");
+        assert_eq!(end_mark(&am), '።');
+    }
+
+    #[test]
+    fn ends_at_dot_before_lowercase_only() {
+        let mk = |s: &str| -> Vec<W> { s.split(' ').map(|w| W { w: w.into(), ..W::default() }).collect() };
+        let de = LangInfo::new("de");
+        let ws = mk("am 3. und 4. Mai");
+        assert!(!ends_at(&ws, 1, &de)); // "3." before "und"
+        assert!(ends_at(&ws, 3, &de));  // "4." before "Mai"
+        let quoted = mk("«end.» he said.");
+        assert!(!ends_at(&quoted, 0, &LangInfo::new("en")));
+        assert!(ends_at(&quoted, 2, &LangInfo::new("en"))); // last word
+        let en = LangInfo::new("en");
+        for (pair, want) in [
+            ("Ready? iPhone", true),
+            ("Hello! world", true),
+            ("Wait… world", true),
+            ("Wait... world", true),
+            ("«Ready?» iPhone", true),
+            ("end. next", false),
+        ] {
+            let p = mk(pair);
+            assert_eq!(ends_at(&p, 0, &en), want, "{pair}");
+        }
+        let ka = LangInfo::new("ka");
+        assert!(ends_at(&mk("ამინდია. ხვალ"), 0, &ka));
+        let am = LangInfo { full_stop: '።', ..LangInfo::new("am") };
+        assert!(ends_at(&mk("ይችላል። iPhone"), 0, &am));
+        assert!(ends_at(&mk("ምንድን፧ iPhone"), 0, &am));
     }
 }

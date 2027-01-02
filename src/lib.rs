@@ -60,6 +60,7 @@ mod pool;
 mod session;
 mod text;
 mod tinypar;
+pub mod tpnc;
 mod vad;
 mod zapformer;
 
@@ -78,12 +79,13 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: 10 recognizes in exactly one language,
-/// given to [`Session::new`] / [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated
-/// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
-/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6); C: `tinyasr_version()`.
+/// Version of the library (its API and the model files it reads: 11 adds TZF8 with optional embedded `.tpnc`
+/// punctuation & capitalization models; 10 recognizes in exactly one language, given to [`Session::new`] /
+/// [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated Conv1d `dec_conv2_k` decoder support
+/// on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting, plus TZF7/6/5/4/3/2/1 and Silero VAD
+/// v5/v6); C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    10
+    11
 }
 
 /// The place of the one language to recognize in among a model's `codes`. `lang` is one of the codes (any case, `_` or
@@ -92,7 +94,11 @@ pub fn version() -> u32 {
 /// list of them.
 fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
     let lang = lang.trim();
-    let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_')));
+    // any case (Unicode too: "no-Bokmål" matches "NO-BOKMÅL"), with `_` equal to `-`
+    fn fold(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().flat_map(char::to_lowercase).map(|c| if c == '_' { '-' } else { c })
+    }
+    let same = |a: &str, b: &str| fold(a).eq(fold(b));
     let what = if lang.is_empty() {
         "no language given: "
     } else if lang.contains([',', ';', ' ', '|', '+']) {
@@ -150,7 +156,7 @@ pub struct Models {
     vad: Vad,
     pub(crate) para: Option<tinypar::TinyPar>,
     #[cfg(feature = "std")]
-    exec: Option<alloc::sync::Arc<par::Exec>>,
+    exec: std::sync::RwLock<Option<alloc::sync::Arc<par::Exec>>>,
 }
 
 impl Models {
@@ -160,7 +166,7 @@ impl Models {
             vad: Vad::from_onnx(f.vad)?,
             para: None,
             #[cfg(feature = "std")]
-            exec: None,
+            exec: std::sync::RwLock::new(None),
         })
     }
 
@@ -173,7 +179,7 @@ impl Models {
             asr: crate::model::Model::from_file(asr.as_ref())?,
             vad: Vad::from_onnx(&vad_bytes)?,
             para: None,
-            exec: None,
+            exec: std::sync::RwLock::new(None),
         })
     }
 
@@ -204,7 +210,14 @@ impl Models {
     /// thread to the cores you want them on. Results are the same for any number of threads.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
-        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+        self.set_threads_shared(threads);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set_threads_shared(&self, threads: usize) {
+        let threads = threads.min(par::MAX_THREADS);
+        let next = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+        *self.exec.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Run the bigger steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for every i in
@@ -212,13 +225,23 @@ impl Models {
     /// too small to be worth splitting stay on one thread).
     #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
-        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+        self.set_parallel_for_shared(threads, f);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn set_parallel_for_shared(&self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        let threads = threads.min(par::MAX_THREADS);
+        let next = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+        *self.exec.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Runs `body` with this instance's threads.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
         #[cfg(feature = "std")]
-        let r = par::enter(self.exec.as_ref(), body);
+        let r = {
+            let exec = self.exec.read().unwrap_or_else(|e| e.into_inner()).clone();
+            par::enter(exec.as_ref(), body)
+        };
         #[cfg(not(feature = "std"))]
         let r = body();
         pool::clear(); // the pass's temporary buffers
@@ -246,9 +269,17 @@ impl Models {
         (self.asr.chunk * 20) as u32
     }
 
+    /// Whether the loaded `.tzf` model embeds a `.tpnc` punctuation & capitalization model (TZF8).
+    pub fn has_pnc(&self) -> bool {
+        self.asr.has_pnc()
+    }
+
     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
     /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
+        if !self.asr.has_head() {
+            return None;
+        }
         self.asr.full_head(turn, lang).1
     }
 }
@@ -257,10 +288,10 @@ impl Models {
 pub struct Options {
     /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
     /// slow device; without a clock their time is estimated as `decode_rtf` x the audio.
-    pub clock: Option<Box<dyn Fn() -> f64>>,
+    pub clock: Option<Box<dyn Fn() -> f64 + Send>>,
     pub decode_rtf: f32,
-    /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
-    /// always greedy.
+    /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest; with context phrases
+    /// set, a beam of 2 runs too, since greedy can't use them). Streaming text is always greedy.
     pub beam: usize,
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
     /// window, count its time against the re-decode budget, and space out periodic re-decodes.
@@ -278,6 +309,11 @@ mod tests {
     use super::one_lang;
 
     #[test]
+    fn library_version_is_11() {
+        assert_eq!(crate::version(), 11);
+    }
+
+    #[test]
     fn exactly_one_language() {
         let uz = ["en", "uz-Latn", "uz-Latin-Russian", "uz-Cyrl"];
         // the model's own codes, each variant by itself
@@ -290,6 +326,20 @@ mod tests {
         // tinylid's plain code: the first variant
         assert_eq!(one_lang(&uz, "uz"), Ok(1));
         assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no"), Ok(1));
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no-bokmål"), Ok(1));
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-BOKMÅL"), Ok(1));
+        assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-NYNORSK"), Ok(2));
+        assert!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "NO-SVENSK").is_err());
+        // English regional pack: plain "en" -> en-US (first), plus all regional variants
+        let en = ["en-US", "en-CA", "en-GB", "en-AU"];
+        assert_eq!(one_lang(&en, "en"), Ok(0));
+        assert_eq!(one_lang(&en, "en-US"), Ok(0));
+        assert_eq!(one_lang(&en, "en_us"), Ok(0));
+        assert_eq!(one_lang(&en, "en-CA"), Ok(1));
+        assert_eq!(one_lang(&en, "en-GB"), Ok(2));
+        assert_eq!(one_lang(&en, "en_gb"), Ok(2));
+        assert_eq!(one_lang(&en, "en-AU"), Ok(3));
+        assert!(one_lang(&en, "en-NZ").is_err());
         // also when the model has only one
         assert_eq!(one_lang(&["fa"], "fa"), Ok(0));
         assert!(one_lang(&["fa"], "").is_err());
@@ -304,5 +354,29 @@ mod tests {
             let e = one_lang(&m, lang).unwrap_err();
             assert!(e.contains(why) && e.contains("en, ru, uk") && e.contains("tinylid_detect"), "{lang:?}: {e}");
         }
+    }
+
+    #[test]
+    fn session_and_models_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::Models>();
+        assert_send::<super::Options>();
+        assert_send::<super::Session<'_>>();
+        assert_send::<super::Transcription<'_>>();
+        assert_send::<super::Vad>();
+        assert_send::<super::lid::Model>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn eou_skips_encoder_pass_without_head() {
+        let dir = std::env::var_os("TINYASR_TEST_MODELS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models")));
+        let Ok(mut m) = super::Models::load_file(dir.join("en.tzf"), dir.join("silero_vad.onnx")) else { return };
+        m.asr.clear_head();
+        assert!(!m.asr.has_head());
+        // If `eou` runs `full_head` -> `encode_audio` -> `encode_full`, indexing `lang_vec[usize::MAX]` panics.
+        assert_eq!(m.eou(&vec![0.0; 16_000], usize::MAX), None);
     }
 }

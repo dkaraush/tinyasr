@@ -4,32 +4,69 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 
 use crate::{Event, Files, Models, Options, Session, Transcription, Word};
 
-pub struct CSession {
-    m: &'static Models,
-    s: Session<'static>,
-    out: Vec<u8>,
+pub struct CModels {
+    m: Arc<Models>,
 }
 
+// Drop order matters: `s` holds references into `_m`'s heap allocation and must drop before `_m`.
+pub struct CSession {
+    s: Session<'static>,
+    out: Vec<u8>,
+    _m: Arc<Models>,
+}
+
+// Drop order matters: `f` holds references into `_m`'s heap allocation and must drop before `_m`.
 pub struct CFile {
-    m: &'static Models,
     f: Transcription<'static>,
     out: Vec<u8>,
+    _m: Arc<Models>,
+}
+
+fn valid_slice_ptr<T>(p: *const T, n: usize) -> bool {
+    if p.is_null() || !p.is_aligned() {
+        return false;
+    }
+    let Some(bytes) = n.checked_mul(core::mem::size_of::<T>()) else {
+        return false;
+    };
+    bytes <= isize::MAX as usize && p.addr().checked_add(bytes).is_some()
+}
+
+unsafe fn as_ref_checked<'a, T>(p: *const T) -> Option<&'a T> {
+    if p.is_null() || !p.is_aligned() { None } else { unsafe { p.as_ref() } }
+}
+
+unsafe fn as_mut_checked<'a, T>(p: *mut T) -> Option<&'a mut T> {
+    if p.is_null() || !p.is_aligned() { None } else { unsafe { p.as_mut() } }
 }
 
 /// # Safety: p is null or points to n bytes.
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
-    if p.is_null() { None } else { Some(unsafe { core::slice::from_raw_parts(p, n) }) }
+    if !valid_slice_ptr(p, n) {
+        return None;
+    }
+    if n == 0 {
+        return Some(&[]);
+    }
+    Some(unsafe { core::slice::from_raw_parts(p, n) })
 }
 
-/// n samples at p; null (or n = 0): none.
+/// n samples at p; null (or n = 0): empty; misaligned or overflowing range: None.
 /// # Safety: p is null or points to n floats.
-unsafe fn samples<'a>(p: *const f32, n: usize) -> &'a [f32] {
-    if p.is_null() || n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } }
+unsafe fn samples<'a>(p: *const f32, n: usize) -> Option<&'a [f32]> {
+    if p.is_null() || n == 0 {
+        return Some(&[]);
+    }
+    if !valid_slice_ptr(p, n) {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(p, n) })
 }
 
 /// A string (null or not UTF-8: empty).
@@ -41,10 +78,20 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
+/// A file's path (null: empty). One that is not UTF-8 is an error: read as empty it would mean "no file".
+/// # Safety: p is null or a NUL-terminated string.
+#[cfg(feature = "std")]
+unsafe fn path<'a>(p: *const c_char) -> Result<&'a str, &'static str> {
+    if p.is_null() {
+        return Ok("");
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| "the path is not UTF-8")
+}
+
 /// The reason of a failure, NUL-terminated, cut to fit (at a character's start).
 /// # Safety: err is null or has err_len bytes.
 unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
-    if err.is_null() || err_len == 0 {
+    if err_len == 0 || !valid_slice_ptr(err as *const u8, err_len) {
         return;
     }
     let mut n = e.len().min(err_len - 1);
@@ -53,7 +100,7 @@ unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
     }
     unsafe {
         core::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
-        *err.add(n) = 0;
+        err.add(n).write(0);
     }
 }
 
@@ -204,7 +251,7 @@ pub unsafe extern "C" fn tinyasr_load(
     vad_len: usize,
     err: *mut c_char,
     err_len: usize,
-) -> *mut Models {
+) -> *mut CModels {
     let r = (|| {
         // SAFETY: the caller passes valid (pointer, length) pairs.
         let f = unsafe {
@@ -216,7 +263,7 @@ pub unsafe extern "C" fn tinyasr_load(
         Models::load(f)
     })();
     match r {
-        Ok(m) => Box::into_raw(Box::new(m)),
+        Ok(m) => Box::into_raw(Box::new(CModels { m: Arc::new(m) })),
         Err(e) => {
             // SAFETY: err is null or has err_len bytes.
             unsafe { put_err(e, err, err_len) };
@@ -235,11 +282,11 @@ pub unsafe extern "C" fn tinyasr_load_file(
     vad_path: *const c_char,
     err: *mut c_char,
     err_len: usize,
-) -> *mut Models {
+) -> *mut CModels {
     let r = (|| {
         // SAFETY: caller passes null or NUL-terminated UTF-8 path strings.
-        let asr = unsafe { text(asr_path) };
-        let vad = unsafe { text(vad_path) };
+        let asr = unsafe { path(asr_path) }?;
+        let vad = unsafe { path(vad_path) }?;
         if asr.is_empty() {
             return Err("no recognizer model");
         }
@@ -249,7 +296,7 @@ pub unsafe extern "C" fn tinyasr_load_file(
         Models::load_file(asr, vad)
     })();
     match r {
-        Ok(m) => Box::into_raw(Box::new(m)),
+        Ok(m) => Box::into_raw(Box::new(CModels { m: Arc::new(m) })),
         Err(e) => {
             // SAFETY: err is null or has err_len bytes.
             unsafe { put_err(e, err, err_len) };
@@ -262,19 +309,22 @@ pub unsafe extern "C" fn tinyasr_load_file(
 #[cfg(feature = "std")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_para_file(
-    m: *mut Models,
+    m: *mut CModels,
     para_path: *const c_char,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
     // SAFETY: m is null or came from tinyasr_load / tinyasr_load_file.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    let Some(cm) = (unsafe { as_mut_checked(m) }) else {
+        return 0;
+    };
+    let Some(m) = Arc::get_mut(&mut cm.m) else {
+        unsafe { put_err("models are in use by an active session or file", err, err_len) };
         return 0;
     };
     // SAFETY: caller passes null or a NUL-terminated path string.
-    let p = unsafe { text(para_path) };
-    let path = if p.is_empty() { None } else { Some(std::path::Path::new(p)) };
-    match m.set_para_file(path) {
+    let p = unsafe { path(para_path) };
+    match p.and_then(|p| m.set_para_file(if p.is_empty() { None } else { Some(std::path::Path::new(p)) })) {
         Ok(()) => 1,
         Err(e) => {
             // SAFETY: err is null or has err_len bytes.
@@ -288,18 +338,30 @@ pub unsafe extern "C" fn tinyasr_set_para_file(
 /// Pass null (or len 0) to disable paragraphing. Returns 1 on success, 0 on failure (reason in `err`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_para(
-    m: *mut Models,
+    m: *mut CModels,
     para: *const u8,
     para_len: usize,
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: m is null or came from tinyasr_load.
+    let Some(cm) = (unsafe { as_mut_checked(m) }) else {
         return 0;
     };
-    // SAFETY: caller passes valid (pointer, length) pair or null.
-    let data = unsafe { bytes(para, para_len) }.filter(|b| !b.is_empty());
+    let Some(m) = Arc::get_mut(&mut cm.m) else {
+        unsafe { put_err("models are in use by an active session or file", err, err_len) };
+        return 0;
+    };
+    let data = if para.is_null() || para_len == 0 {
+        None
+    } else {
+        // SAFETY: caller passes valid (pointer, length) pair.
+        let Some(b) = (unsafe { bytes(para, para_len) }) else {
+            unsafe { put_err("invalid paragraph model buffer", err, err_len) };
+            return 0;
+        };
+        Some(b)
+    };
     match m.set_para(data) {
         Ok(()) => 1,
         Err(e) => {
@@ -310,22 +372,22 @@ pub unsafe extern "C" fn tinyasr_set_para(
     }
 }
 
-/// Free models (after every session / file using them).
+/// Free models (any still-live session or file retains the underlying weights until it is freed).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_free(m: *mut Models) {
-    if !m.is_null() {
-        // SAFETY: m came from tinyasr_load.
+pub unsafe extern "C" fn tinyasr_free(m: *mut CModels) {
+    if !m.is_null() && m.is_aligned() {
+        // SAFETY: m came from tinyasr_load / tinyasr_load_file.
         drop(unsafe { Box::from_raw(m) });
     }
 }
 
 /// Run the bigger steps on up to `threads` threads (0, 1: only the calling one). See `Models::set_threads`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_set_threads(m: *mut Models, threads: u32) {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+pub unsafe extern "C" fn tinyasr_set_threads(m: *mut CModels, threads: u32) {
+    // SAFETY: m is null or came from tinyasr_load.
     #[cfg(feature = "std")]
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.set_threads(threads as usize);
+    if let Some(cm) = unsafe { as_ref_checked(m as *const CModels) } {
+        cm.m.set_threads_shared(threads as usize);
     }
     #[cfg(not(feature = "std"))]
     let _ = (m, threads);
@@ -356,16 +418,16 @@ impl User {
 
 /// Run the bigger steps through the host's parallel-for (`threads`: how many it runs at once); NULL: one thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut CModels, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
+    // SAFETY: m is null or came from tinyasr_load.
     #[cfg(feature = "std")]
-    if let Some(m) = unsafe { m.as_mut() } {
+    if let Some(cm) = unsafe { as_ref_checked(m as *const CModels) } {
         let Some(f) = f else {
-            m.set_threads(1);
+            cm.m.set_threads_shared(1);
             return;
         };
         let user = User(user);
-        m.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
+        cm.m.set_parallel_for_shared(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
             unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
                 // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
                 let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
@@ -382,23 +444,25 @@ pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<Para
 
 /// Streaming chunk of the recognizer (ms).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_chunk_ms(m: *const Models) -> u32 {
+pub unsafe extern "C" fn tinyasr_chunk_ms(m: *const CModels) -> u32 {
     // SAFETY: m is null or came from tinyasr_load.
-    unsafe { m.as_ref() }.map_or(0, |m| m.chunk_ms())
+    unsafe { as_ref_checked(m) }.map_or(0, |cm| cm.m.chunk_ms())
 }
 
 /// How many languages the model has.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_lang_count(m: *const Models) -> u32 {
+pub unsafe extern "C" fn tinyasr_lang_count(m: *const CModels) -> u32 {
     // SAFETY: m is null or came from tinyasr_load.
-    unsafe { m.as_ref() }.map_or(0, |m| m.asr.langs.len() as u32)
+    unsafe { as_ref_checked(m) }.map_or(0, |cm| cm.m.asr.langs.len() as u32)
 }
 
 /// The code of the model's i-th language ("en", "uz_cyrillic", ...; valid while the models are loaded), or null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char {
+pub unsafe extern "C" fn tinyasr_lang(m: *const CModels, i: u32) -> *const c_char {
     // SAFETY: m is null or came from tinyasr_load.
-    unsafe { m.as_ref() }.and_then(|m| m.asr.langs.get(i as usize)).map_or(core::ptr::null(), |l| l.code0.as_ptr() as *const c_char)
+    unsafe { as_ref_checked(m) }
+        .and_then(|cm| cm.m.asr.langs.get(i as usize))
+        .map_or(core::ptr::null(), |l| l.code0.as_ptr() as *const c_char)
 }
 
 /// A live session. `lang`: the one language to recognize in (see `Session::new`). Null with the
@@ -406,7 +470,7 @@ pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char
 /// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: non-zero to save CPU on low/mid-range devices.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_new(
-    m: *const Models,
+    m: *const CModels,
     lang: *const c_char,
     clock: Option<extern "C" fn() -> f64>,
     beam: u32,
@@ -414,8 +478,8 @@ pub unsafe extern "C" fn tinyasr_session_new(
     err: *mut c_char,
     err_len: usize,
 ) -> *mut CSession {
-    // SAFETY: m is null or came from tinyasr_load and outlives the session (the caller's contract).
-    let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
+    // SAFETY: m is null or came from tinyasr_load.
+    let Some(cm) = (unsafe { as_ref_checked(m) }) else {
         return core::ptr::null_mut();
     };
     let mut opt = Options::default();
@@ -426,9 +490,12 @@ pub unsafe extern "C" fn tinyasr_session_new(
     if let Some(c) = clock {
         opt.clock = Some(Box::new(move || c()));
     }
+    let m_arc = Arc::clone(&cm.m);
+    // SAFETY: `m_arc` is stored in `CSession._m` after `s`, so the heap allocation outlives `s` and is never moved.
+    let m_ref: &'static Models = unsafe { &*Arc::as_ptr(&m_arc) };
     // SAFETY: lang is null or NUL-terminated; err is null or has err_len bytes.
-    match Session::new(m, unsafe { text(lang) }, opt) {
-        Ok(s) => Box::into_raw(Box::new(CSession { m, s, out: Vec::new() })),
+    match Session::new(m_ref, unsafe { text(lang) }, opt) {
+        Ok(s) => Box::into_raw(Box::new(CSession { s, out: Vec::new(), _m: m_arc })),
         Err(e) => {
             unsafe { put_err(&e, err, err_len) };
             core::ptr::null_mut()
@@ -440,10 +507,13 @@ pub unsafe extern "C" fn tinyasr_session_new(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_push(s: *mut CSession, pcm: *const f32, n: usize) -> *const c_char {
     // SAFETY: s is null or came from tinyasr_session_new; pcm is null or points to n floats.
-    let Some(s) = (unsafe { s.as_mut() }) else {
+    let Some(s) = (unsafe { as_mut_checked(s) }) else {
         return core::ptr::null();
     };
-    let e = events_json(&s.s.push(unsafe { samples(pcm, n) }));
+    let Some(pcm) = (unsafe { samples(pcm, n) }) else {
+        return core::ptr::null();
+    };
+    let e = events_json(&s.s.push(pcm));
     put(&mut s.out, &e)
 }
 
@@ -451,7 +521,7 @@ pub unsafe extern "C" fn tinyasr_session_push(s: *mut CSession, pcm: *const f32,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_finish(s: *mut CSession) -> *const c_char {
     // SAFETY: s is null or came from tinyasr_session_new.
-    let Some(s) = (unsafe { s.as_mut() }) else {
+    let Some(s) = (unsafe { as_mut_checked(s) }) else {
         return core::ptr::null();
     };
     let e = events_json(&s.s.finish());
@@ -462,13 +532,13 @@ pub unsafe extern "C" fn tinyasr_session_finish(s: *mut CSession) -> *const c_ch
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_lang(s: *const CSession) -> *const c_char {
     // SAFETY: s is null or came from tinyasr_session_new.
-    unsafe { s.as_ref() }.map_or(core::ptr::null(), |s| lang_str(s.m, s.s.lang()))
+    unsafe { as_ref_checked(s) }.map_or(core::ptr::null(), |s| lang_str(&s._m, s.s.lang()))
 }
 
 /// Set context biasing for a live session's full-context re-decodes from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (media caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_set_context(
     s: *mut CSession,
@@ -478,7 +548,7 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
     score: f32,
 ) {
     // SAFETY: s is null or came from tinyasr_session_new; strings are null or NUL-terminated UTF-8.
-    let Some(s) = (unsafe { s.as_mut() }) else {
+    let Some(s) = (unsafe { as_mut_checked(s) }) else {
         return;
     };
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
@@ -488,7 +558,7 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
-    if !s.is_null() {
+    if !s.is_null() && s.is_aligned() {
         // SAFETY: s came from tinyasr_session_new.
         drop(unsafe { Box::from_raw(s) });
     }
@@ -497,15 +567,18 @@ pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
 /// A recorded file, fed in chunks (16 kHz mono float) via `tinyasr_file_push` and ended with `tinyasr_file_finish`.
 /// `lang` (exactly one), `beam` and `err` as for sessions.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char, beam: u32, err: *mut c_char, err_len: usize) -> *mut CFile {
-    // SAFETY: m is null or came from tinyasr_load and outlives the file.
-    let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
+pub unsafe extern "C" fn tinyasr_file_new(m: *const CModels, lang: *const c_char, beam: u32, err: *mut c_char, err_len: usize) -> *mut CFile {
+    // SAFETY: m is null or came from tinyasr_load.
+    let Some(cm) = (unsafe { as_ref_checked(m) }) else {
         return core::ptr::null_mut();
     };
     let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
+    let m_arc = Arc::clone(&cm.m);
+    // SAFETY: `m_arc` is stored in `CFile._m` after `f`, so the heap allocation outlives `f` and is never moved.
+    let m_ref: &'static Models = unsafe { &*Arc::as_ptr(&m_arc) };
     // SAFETY: lang is null or NUL-terminated; err is null or has err_len bytes.
-    match Transcription::new(m, unsafe { text(lang) }, beam) {
-        Ok(f) => Box::into_raw(Box::new(CFile { m, f, out: Vec::new() })),
+    match Transcription::new(m_ref, unsafe { text(lang) }, beam) {
+        Ok(f) => Box::into_raw(Box::new(CFile { f, out: Vec::new(), _m: m_arc })),
         Err(e) => {
             unsafe { put_err(&e, err, err_len) };
             core::ptr::null_mut()
@@ -516,7 +589,7 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, lang: *const c_char,
 /// Set context biasing for a file transcription from raw text (any may be NULL/empty):
 /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
 /// `caption` (video caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
+/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_set_context(
     f: *mut CFile,
@@ -526,7 +599,7 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
     score: f32,
 ) {
     // SAFETY: f is null or came from tinyasr_file_new; strings are null or NUL-terminated UTF-8.
-    let Some(f) = (unsafe { f.as_mut() }) else {
+    let Some(f) = (unsafe { as_mut_checked(f) }) else {
         return;
     };
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
@@ -538,8 +611,8 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_push(f: *mut CFile, pcm: *const f32, n: usize) {
     // SAFETY: f is null or came from tinyasr_file_new; pcm is null or points to n floats.
-    if let Some(f) = unsafe { f.as_mut() } {
-        f.f.push(unsafe { samples(pcm, n) });
+    if let (Some(f), Some(pcm)) = (unsafe { as_mut_checked(f) }, unsafe { samples(pcm, n) }) {
+        f.f.push(pcm);
     }
 }
 
@@ -547,7 +620,7 @@ pub unsafe extern "C" fn tinyasr_file_push(f: *mut CFile, pcm: *const f32, n: us
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_finish(f: *mut CFile) {
     // SAFETY: f is null or came from tinyasr_file_new.
-    if let Some(f) = unsafe { f.as_mut() } {
+    if let Some(f) = unsafe { as_mut_checked(f) } {
         f.f.finish();
     }
 }
@@ -555,7 +628,7 @@ pub unsafe extern "C" fn tinyasr_file_finish(f: *mut CFile) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
-    unsafe { f.as_ref() }.map_or(core::ptr::null(), |f| lang_str(f.m, f.f.lang()))
+    unsafe { as_ref_checked(f) }.map_or(core::ptr::null(), |f| lang_str(&f._m, f.f.lang()))
 }
 
 /// The next piece's final words (JSON array of {"text", "start", "end"}), or null when more audio is needed
@@ -563,7 +636,7 @@ pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
-    let Some(f) = (unsafe { f.as_mut() }) else {
+    let Some(f) = (unsafe { as_mut_checked(f) }) else {
         return core::ptr::null();
     };
     match f.f.next() {
@@ -580,7 +653,7 @@ pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_progress(f: *const CFile) -> f32 {
     // SAFETY: f is null or came from tinyasr_file_new.
-    let Some(f) = (unsafe { f.as_ref() }) else {
+    let Some(f) = (unsafe { as_ref_checked(f) }) else {
         return -1.0;
     };
     let f = &f.f;
@@ -591,12 +664,12 @@ pub unsafe extern "C" fn tinyasr_file_progress(f: *const CFile) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_position(f: *const CFile) -> f32 {
     // SAFETY: f is null or came from tinyasr_file_new.
-    unsafe { f.as_ref() }.map_or(-1.0, |f| f.f.position())
+    unsafe { as_ref_checked(f) }.map_or(-1.0, |f| f.f.position())
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
-    if !f.is_null() {
+    if !f.is_null() && f.is_aligned() {
         // SAFETY: f came from tinyasr_file_new.
         drop(unsafe { Box::from_raw(f) });
     }
@@ -605,6 +678,38 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_api_version_is_11() {
+        assert_eq!(tinyasr_version(), 11);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_path_that_is_not_utf8_is_an_error() {
+        unsafe {
+            assert_eq!((path(core::ptr::null()), path(c"".as_ptr()), path(c"a/é".as_ptr())), (Ok(""), Ok(""), Ok("a/é")));
+            assert!(path(c"a/\xe9".as_ptr()).is_err());
+            let mut err = [0 as c_char; 64];
+            assert!(tinyasr_load_file(c"a/\xe9".as_ptr(), c"vad".as_ptr(), err.as_mut_ptr(), err.len()).is_null());
+            assert_eq!(text(err.as_ptr()), "the path is not UTF-8");
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_misaligned_and_oversized_slices() {
+        let buf = [0u8; 16];
+        let misaligned = unsafe { buf.as_ptr().add(1) as *const f32 };
+        unsafe {
+            assert!(samples(misaligned, 1).is_none());
+            assert!(samples(buf.as_ptr() as *const f32, usize::MAX).is_none());
+            assert_eq!(samples(core::ptr::null(), 100), Some(&[][..]));
+            assert!(bytes(buf.as_ptr(), usize::MAX).is_none());
+            let mut err = [0 as c_char; 64];
+            assert!(tinyasr_load(buf.as_ptr(), usize::MAX, buf.as_ptr(), 1, err.as_mut_ptr(), err.len()).is_null());
+            assert_eq!(text(err.as_ptr()), "no recognizer model");
+        }
+    }
 
     #[test]
     fn events_json_formats_floats_and_escapes() {

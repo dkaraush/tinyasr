@@ -353,8 +353,7 @@ impl TinyPar {
 
     /// Map a tinyasr language tag ("en", "zh-Hans", "uz-Latn", "ar-EG") to our lang_id (0 = unk).
     pub(crate) fn lang_id(&self, code: &str) -> usize {
-        let base = code.split(['-', '_']).next().unwrap_or("");
-        self.lang_list.iter().position(|c| c.eq_ignore_ascii_case(base)).unwrap_or(0)
+        lang_index(&self.lang_list, code)
     }
 
     /// Predict `[p0, p1, p2]` for each sentence `0..sents.len()` (break BEFORE sentence `i`).
@@ -419,7 +418,7 @@ impl TinyPar {
             let sc = &mut feat[3 * EMB_DIM..3 * EMB_DIM + N_SCALARS];
             sc[0] = (1.0 + clen).ln() / 5.0;
             sc[1] = (1.0 + wlen).ln() / 4.0;
-            sc[2] = if matches!(last_ch, '?' | '؟' | '？') { 1.0 } else { 0.0 };
+            sc[2] = if matches!(last_ch, '?' | '؟' | '？' | '፧') { 1.0 } else { 0.0 };
             sc[3] = if matches!(last_ch, '!' | '！') { 1.0 } else { 0.0 };
             sc[4] = if last_ch == ':' { 1.0 } else { 0.0 };
             sc[5] = if s.ends_with("...") || s.ends_with('…') { 1.0 } else { 0.0 };
@@ -596,6 +595,23 @@ impl TinyPar {
     }
 }
 
+/// The place of a tinyasr language in the model's list: its base code, but Kurdish by its variant, as the list has the
+/// two under codes of their own (ku.tzf names them "ku-Sorani", "ku-Kurmanji"). 0 (unk) if the list lacks it.
+fn lang_index(list: &[String], code: &str) -> usize {
+    let mut parts = code.split(['-', '_']);
+    let base = parts.next().unwrap_or("");
+    let c = if base.eq_ignore_ascii_case("ku") {
+        match (parts.next(), parts.next()) {
+            (Some(v), None) if v.eq_ignore_ascii_case("sorani") => "ckb",
+            (Some(v), None) if v.eq_ignore_ascii_case("kurmanji") => "kmr",
+            _ => base,
+        }
+    } else {
+        base
+    };
+    list.iter().position(|l| l.eq_ignore_ascii_case(c)).unwrap_or(0)
+}
+
 #[inline]
 fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut h: u32 = 2166136261;
@@ -661,16 +677,21 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
 }
 
 /// Split a slice of `Word` into individual sentence slices (ending at sentence-terminal punctuation).
-/// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g.").
+/// Never splits on `.` before a lowercase word (`e.g. foo`, `т.е. обычную`) or after honorific/title/initial
+/// abbreviations (`Dr. Smith`, `Prof. Pamela`, `Mrs. Craig`, `U.S. Army`, `J. K. Rowling`, `г. Москва`).
+/// Hard terminal marks (`?`, `!`, `。`, `？`, `！`, etc.) always split even before lowercase-initial brands (`Ready? iPhone sales rose.`).
 fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     let words: Vec<Word> = ws.into_iter().filter(|w| w.text != "\n" && w.text != "\n\n").collect();
     let mut out = Vec::new();
     let mut cur = Vec::new();
     for i in 0..words.len() {
-        let ends = is_sent_end(&words[i].text);
-        let next_lower = words.get(i + 1).is_some_and(|nw| starts_lowercase(&nw.text));
+        let next = words[i + 1..]
+            .iter()
+            .find(|nw| !nw.text.trim().is_empty())
+            .map(|nw| nw.text.as_str());
+        let split = is_sentence_boundary(&words[i].text, next);
         cur.push(words[i].clone());
-        if ends && !next_lower {
+        if split {
             out.push(core::mem::take(&mut cur));
         }
     }
@@ -680,21 +701,112 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     out
 }
 
+/// Not Georgian: all its letters are lower case to Unicode, also the first one of a sentence.
 #[inline]
-fn starts_lowercase(s: &str) -> bool {
-    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
+pub(crate) fn starts_lowercase(s: &str) -> bool {
+    s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase() && !crate::text::georgian(c))
 }
 
-#[inline]
-fn is_sent_end(s: &str) -> bool {
-    let t = s.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
+/// Whether `word` followed by optional `next` ends a sentence for paragraphing.
+/// The closing marks after the end are skipped, as the model files write them too ("lang.K.quotes": “ closes a Czech and
+/// Slovak quote), and the Chinese and Japanese ones.
+fn is_sentence_boundary(word: &str, next: Option<&str>) -> bool {
+    let t = word.trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '»' | '”' | '“' | '’' | '‘' | ')' | ']' | '」' | '』' | '》' | '〉' | '】' | '）')
+    });
     if t.ends_with("...") || t.ends_with('…') {
         return false;
     }
     let Some(c) = t.chars().last() else {
         return false;
     };
-    matches!(c, '.' | '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '։' | '۔' | '།')
+    if matches!(c, '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '፧' | '։' | '۔' | '།') {
+        return true;
+    }
+    if c != '.' {
+        return false;
+    }
+    let Some(nw) = next else {
+        return true;
+    };
+    if starts_lowercase(nw) {
+        return false;
+    }
+    // If the period was closed by a quote/bracket (e.g. `said "U.S."`), allow sentence end.
+    let has_closing_quote = t.len() < word.len();
+    if has_closing_quote {
+        return true;
+    }
+    !is_non_terminal_abbrev(t, nw)
+}
+
+/// True when `tok` (ending with `.`) is an abbreviation that continues into `next` rather than ending a sentence.
+fn is_non_terminal_abbrev(tok: &str, next: &str) -> bool {
+    let clean = tok.trim_start_matches(|c: char| matches!(c, '"' | '\'' | '«' | '“' | '„' | '‘' | '(' | '[' | '「' | '『' | '（'));
+    let Some(stem) = clean.strip_suffix('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    // Single uppercase initial (e.g. "J. K. Rowling", "A. C. McCoy", "В. И. Ленин")
+    let mut chars = stem.chars();
+    if let (Some(first), None) = (chars.next(), chars.next()) {
+        if first.is_uppercase() {
+            return true;
+        }
+    }
+    let low = clean.to_lowercase();
+    // Honorifics, titles, address/reference prefixes that almost never end a sentence before a following word
+    if matches!(
+        low.as_str(),
+        "mr." | "mrs." | "ms." | "dr." | "prof." | "sr." | "jr." | "st." | "rev." | "gen." | "col." | "maj."
+            | "capt." | "lt." | "sgt." | "gov." | "sen." | "rep." | "pres." | "fr." | "mt." | "ft." | "vs."
+            | "no." | "fig." | "vol." | "ch." | "sec." | "art." | "dept." | "univ." | "approx." | "est."
+            | "e.g." | "i.e." | "etc."
+            | "г." | "ул." | "д." | "кв." | "просп." | "пр." | "им." | "св." | "акад." | "проф." | "тов."
+            | "гр." | "стр." | "рис." | "гл." | "см." | "др." | "т.е." | "т.д." | "т.п."
+            | "m." | "mme." | "mlle." | "hr." | "hrn." | "bzw." | "z.b." | "d.h." | "srta." | "sra." | "dra."
+    ) {
+        return true;
+    }
+    // Multi-dot initialisms like "U.S.", "U.K.", "U.S.A.", "Ph.D.", "a.m.", "p.m." before a modifier/noun
+    // (still allow sentence end before common clause starters like "He", "The", "Then", "In", "But", "However").
+    // Skip domains ("example.com.", "github.com.", "google.co.uk.", "t.me.") and decimals ("3.14."):
+    // every part must be 1–2 letters, and a 2-letter final part must be Titlecase (e.g. "M.Sc."), never a TLD.
+    let is_multi_dot_abbrev = stem.contains('.')
+        && stem.split('.').all(|p| {
+            let n = p.chars().count();
+            (1..=2).contains(&n) && p.chars().all(char::is_alphabetic)
+        })
+        && stem.rsplit('.').next().is_some_and(|last| {
+            let mut ch = last.chars();
+            match (ch.next(), ch.next(), ch.next()) {
+                (Some(_), None, None) => true,
+                (Some(a), Some(b), None) => a.is_uppercase() && b.is_lowercase(),
+                _ => false,
+            }
+        });
+    if is_multi_dot_abbrev {
+        let next_clean = next
+            .trim_matches(|c: char| !c.is_alphabetic())
+            .to_lowercase();
+        let clause_starter = matches!(
+            next_clean.as_str(),
+            "the" | "a" | "an" | "this" | "that" | "these" | "those" | "there" | "here"
+                | "he" | "she" | "it" | "they" | "we" | "you" | "i"
+                | "and" | "but" | "or" | "so" | "yet" | "however" | "then" | "after" | "before"
+                | "when" | "while" | "if" | "although" | "because" | "since" | "in" | "on" | "at" | "for"
+        );
+        return !clause_starter;
+    }
+    false
+}
+
+#[cfg(test)]
+#[inline]
+fn is_sent_end(s: &str) -> bool {
+    is_sentence_boundary(s, None)
 }
 
 /// Join a slice of `Word` into plain sentence text for tinypar feature extraction.
@@ -718,7 +830,7 @@ pub(crate) struct ParaState {
     para_sents: usize,
     para_chars: usize,
     total_chars: usize,
-    prev_ended: bool,
+    prev_last_word: Option<String>,
 }
 
 impl ParaState {
@@ -728,7 +840,7 @@ impl ParaState {
             para_sents: 0,
             para_chars: 0,
             total_chars: 0,
-            prev_ended: true,
+            prev_last_word: None,
         }
     }
 
@@ -751,11 +863,16 @@ impl ParaState {
 
         for (si, sp) in sent_pieces.into_iter().enumerate() {
             let sent_text = sent_texts[si].clone();
-            if sent_text.is_empty() {
+            let Some(first_word) = sp.iter().find(|w| !w.text.trim().is_empty()).map(|w| w.text.as_str()) else {
                 out.extend(sp);
                 continue;
-            }
-            let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
+            };
+            let last_word = sp
+                .iter()
+                .rev()
+                .find(|w| !w.text.trim().is_empty())
+                .map(|w| w.text.clone())
+                .unwrap();
             let start = sp[0].start;
             let sent_chars = sent_text.chars().count();
             self.total_chars += sent_chars;
@@ -764,15 +881,20 @@ impl ParaState {
                 self.hist_sents.push(sent_text);
                 self.para_sents = 1;
                 self.para_chars = sent_chars;
-                self.prev_ended = ends_here;
+                self.prev_last_word = Some(last_word);
                 out.extend(sp);
                 continue;
             }
 
-            // Never break mid-sentence: if the previous piece did not end with sentence-terminal
-            // punctuation (e.g. cut at 20s cap/hesitation) or this fragment starts lowercase,
-            // merge it onto the previous sentence in history and emit with no break.
-            if !self.prev_ended || starts_lowercase(&sent_text) {
+            // Never break mid-sentence: evaluate the cross-piece boundary identically to in-piece
+            // `split_into_sentences` (e.g. cut at 20s cap/hesitation, lowercase continuation after `.`,
+            // or abbreviation like "Dr." | "Smith"), while still recognizing hard terminal boundaries
+            // like "Ready?" | "iPhone".
+            if self
+                .prev_last_word
+                .as_deref()
+                .is_some_and(|prev| !is_sentence_boundary(prev, Some(first_word)))
+            {
                 if let Some(last) = self.hist_sents.last_mut() {
                     if !sp[0].join && !last.is_empty() {
                         last.push(' ');
@@ -780,7 +902,7 @@ impl ParaState {
                     last.push_str(&sent_text);
                 }
                 self.para_chars += sent_chars;
-                self.prev_ended = ends_here;
+                self.prev_last_word = Some(last_word);
                 out.extend(sp);
                 continue;
             }
@@ -790,7 +912,7 @@ impl ParaState {
             }
             let cur_idx = self.hist_sents.len();
             self.hist_sents.push(sent_text);
-            self.prev_ended = ends_here;
+            self.prev_last_word = Some(last_word);
 
             if self.total_chars < MIN_PARA_CHARS {
                 self.para_sents += 1;
@@ -858,17 +980,25 @@ impl ParaState {
     /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
     /// (a recording's first ~300 characters, sentences going on from the piece before).
     pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
-        let (mut first, mut prev_ended, mut total) = (self.hist_sents.is_empty(), self.prev_ended, self.total_chars);
-        for sp in split_into_sentences(ws.to_vec()) {
-            let text = join_words(&sp);
-            if text.is_empty() {
+        let mut first = self.hist_sents.is_empty();
+        let mut prev_last = self.prev_last_word.as_deref();
+        let mut total = self.total_chars;
+        let sent_pieces = split_into_sentences(ws.to_vec());
+        for sp in &sent_pieces {
+            let Some(first_word) = sp.iter().find(|w| !w.text.trim().is_empty()).map(|w| w.text.as_str()) else {
                 continue;
-            }
-            let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
+            };
+            let last_word = sp
+                .iter()
+                .rev()
+                .find(|w| !w.text.trim().is_empty())
+                .map(|w| w.text.as_str())
+                .unwrap();
+            let text = join_words(sp);
             total += text.chars().count();
-            let merged = !first && (!prev_ended || starts_lowercase(&text));
+            let merged = !first && prev_last.is_some_and(|prev| !is_sentence_boundary(prev, Some(first_word)));
             first = false;
-            prev_ended = ends_here;
+            prev_last = Some(last_word);
             if merged || total < MIN_PARA_CHARS {
                 continue;
             }
@@ -1001,6 +1131,31 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    /// The codes of the recognizer's files in the list of tinypar.tpar (shortened).
+    #[test]
+    fn language_codes() {
+        let list = ["unk", "ckb", "en", "no", "sr", "uz", "zh"].map(String::from);
+        for (code, l) in [
+            ("en", "en"),
+            ("zh-Hans", "zh"),
+            ("uz-Latin-Russian", "uz"),
+            ("sr_latn", "sr"),
+            ("no-Bokmål", "no"),
+            ("ku-Sorani", "ckb"),
+            ("KU-sorani", "ckb"),
+            ("ku_Sorani", "ckb"),
+        ] {
+            assert_eq!(list[lang_index(&list, code)], l, "{code}");
+        }
+        for code in ["ku-Kurmanji", "ku_Kurmanji", "xx", ""] {
+            assert_eq!(lang_index(&list, code), 0, "{code}"); // not in the list
+        }
+        let with_kmr = ["unk", "ckb", "kmr"].map(String::from);
+        for (code, l) in [("ku-Sorani", "ckb"), ("ku-Kurmanji", "kmr"), ("ku_kurmanji", "kmr")] {
+            assert_eq!(with_kmr[lang_index(&with_kmr, code)], l, "{code}");
+        }
+    }
+
     #[test]
     fn tpar4_load_and_predict() {
         let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
@@ -1008,6 +1163,8 @@ mod tests {
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
+        assert_ne!(m.lang_id("ku-Sorani"), 0);
+        assert_eq!(m.lang_id("ku-Sorani"), m.lang_id("ckb"));
         let sents = [
             "Hey guys, welcome back to the channel.",
             "Today we are talking about Fortnite and how player-made maps took over half of all playtime.",
@@ -1023,6 +1180,23 @@ mod tests {
             assert!((sum - 1.0).abs() < 1e-4, "softmax sum={sum}");
             std::eprintln!("RUST [{i}] p0={:.4} p1={:.4} p2={:.4}", pr[0], pr[1], pr[2]);
         }
+    }
+
+    /// Georgian has no capitals: its sentences are still split, and a break can go between them.
+    #[test]
+    fn splits_georgian_sentences() {
+        let ws = |s: &str| -> Vec<Word> { s.split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect() };
+        assert_eq!(ParaState::split_texts(&ws("დღეს კარგი ამინდია. ხვალ წვიმა იქნება.")), ["დღეს კარგი ამინდია.", "ხვალ წვიმა იქნება."]);
+        assert_eq!(ParaState::split_texts(&ws("т.е. обычную модель. Затем дальше.")), ["т.е. обычную модель.", "Затем дальше."]);
+    }
+
+    /// Ethiopic full stop (።) and question mark (፧) end sentences.
+    #[test]
+    fn splits_ethiopic_sentences() {
+        let ws = |s: &str| -> Vec<Word> { s.split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect() };
+        assert!(is_sent_end("ይችላል።"));
+        assert!(is_sent_end("ምንድን፧"));
+        assert_eq!(ParaState::split_texts(&ws("ምንድን፧ ምንም። አዎ።")), ["ምንድን፧", "ምንም።", "አዎ።"]);
     }
 
     #[test]
@@ -1050,6 +1224,121 @@ mod tests {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
+    }
+
+    /// A sentence that ends in a closing quote or bracket ends, whichever marks its language closes with.
+    #[test]
+    fn sentence_ends_inside_closing_marks() {
+        for w in ["konec.»", "koniec.”", "konec.“", "konec?“", "end.’", "好。」", "好？』", "好！）"] {
+            assert!(is_sent_end(w), "{w}");
+        }
+        for w in ["konec“", "konec...“", "「好」", "“"] {
+            assert!(!is_sent_end(w), "{w}");
+        }
+        let ws: Vec<Word> = "Řekl: „To je konec.“ Potom odešel.".split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect();
+        assert_eq!(ParaState::split_texts(&ws), ["Řekl: „To je konec.“", "Potom odešel."]);
+        let zh: Vec<Word> = "他说：「好。」 然后走了。".split(' ').map(|w| Word { text: w.into(), start: 0.0, end: 0.1, join: false }).collect();
+        assert_eq!(ParaState::split_texts(&zh), ["他说：「好。」", "然后走了。"]);
+    }
+
+    fn always_break_tinypar() -> TinyPar {
+        TinyPar {
+            lang_list: vec![String::from("unk")],
+            tau_pp: 0.5,
+            tau_nl: 0.5,
+            emb_q4: vec![0u8; NUM_BUCKETS * 32],
+            emb_sc: vec![0.0; NUM_BUCKETS],
+            lang_emb: vec![0.0; LANG_EMB_DIM],
+            in_w: Packed::from_rows(&vec![0.0; D_MODEL * IN_DIM], D_MODEL, IN_DIM),
+            in_b: vec![0.0; D_MODEL],
+            in_nw: vec![1.0; D_MODEL],
+            in_nb: vec![0.0; D_MODEL],
+            pos_emb: vec![0.0; MAX_POS * D_MODEL],
+            layers: Vec::new(),
+            h_nw: vec![1.0; 2 * D_MODEL],
+            h_nb: vec![0.0; 2 * D_MODEL],
+            h1_w: Packed::from_rows(&vec![0.0; D_MODEL * 2 * D_MODEL], D_MODEL, 2 * D_MODEL),
+            h1_b: vec![0.0; D_MODEL],
+            h3_w: Packed::from_rows(&vec![0.0; 3 * D_MODEL], 3, D_MODEL),
+            h3_b: vec![0.0, 0.0, 10.0],
+        }
+    }
+
+    #[test]
+    fn domains_are_not_abbreviations() {
+        let mk = |s: &str| -> Vec<Word> {
+            s.split_whitespace()
+                .map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false })
+                .collect()
+        };
+        for (input, want) in [
+            ("Visit example.com. Smith built it.", ["Visit example.com.", "Smith built it."]),
+            ("See github.com. Smith merged it.", ["See github.com.", "Smith merged it."]),
+            ("Check google.co.uk. Smith wrote it.", ["Check google.co.uk.", "Smith wrote it."]),
+            ("Open t.me. Smith sent it.", ["Open t.me.", "Smith sent it."]),
+            ("Open T.me. Smith sent it.", ["Open T.me.", "Smith sent it."]),
+            ("Pi is 3.14. Smith checked it.", ["Pi is 3.14.", "Smith checked it."]),
+        ] {
+            assert_eq!(ParaState::split_texts(&mk(input)), want, "{input}");
+        }
+        for input in [
+            "The U.S. Army marched on.",
+            "Read U.S.A. Today tomorrow.",
+            "She is a Ph.D. Candidate here.",
+            "Pick e.g. Paris first.",
+            "Use i.e. Rust here.",
+            "At 9 a.m. Smith arrived.",
+            "At 5 p.m. Eastern time.",
+            "We met in St. Louis today.",
+            "Ask Mr. Smith tomorrow.",
+            "Call Dr. Smith now.",
+        ] {
+            assert_eq!(ParaState::split_texts(&mk(input)), [input], "{input}");
+        }
+    }
+
+    #[test]
+    fn cross_piece_boundaries_match_in_piece() {
+        let para = always_break_tinypar();
+        let mk = |s: &str| -> Vec<Word> {
+            s.split_whitespace()
+                .map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false })
+                .collect()
+        };
+        let intro1 = mk("This is a sufficiently long opening sentence designed to comfortably push the paragraph state past the minimum character count required for paragraph formatting.");
+        let intro2 = mk("Here is a second long sentence that ensures the current paragraph block has at least two sentences and well over two hundred characters before testing Dr.");
+
+        // 1. Cross-piece abbreviation ("Dr." | "Smith") must NOT break, even with an intervening empty/newline piece.
+        let mut st = ParaState::new();
+        st.format_piece(&para, intro1.clone(), &[], "en");
+        st.format_piece(&para, intro2.clone(), &[], "en");
+        assert!(st.total_chars >= MIN_PARA_CHARS);
+        let empty = vec![Word { text: String::from("\n"), start: 0.0, end: 0.0, join: true }, Word { text: String::new(), start: 0.0, end: 0.0, join: false }];
+        assert!(!st.reads_lookahead(&empty));
+        st.format_piece(&para, empty, &[], "en");
+        let smith = mk("Smith arrived at the station on time.");
+        assert!(!st.reads_lookahead(&smith), "Dr. | Smith should merge without reading lookahead");
+        let out = st.format_piece(&para, smith, &[], "en");
+        assert!(!out.iter().any(|w| w.text == "\n" || w.text == "\n\n"), "Dr. | Smith broke: {out:?}");
+
+        // 2. Cross-piece hard terminal punctuation before lowercase-initial brand ("Ready?" | "iPhone") MUST be a boundary.
+        let mut st2 = ParaState::new();
+        st2.format_piece(&para, intro1.clone(), &[], "en");
+        let q = mk("Here is a second long sentence that pushes total length well past three hundred characters on its own and ends with a question, are you Ready?");
+        st2.format_piece(&para, q, &[], "en");
+        assert!(st2.total_chars >= MIN_PARA_CHARS);
+        let iphone = mk("iPhone sales rose sharply this quarter.");
+        assert!(st2.reads_lookahead(&iphone), "Ready? | iPhone should be a sentence boundary");
+        let out2 = st2.format_piece(&para, iphone, &[], "en");
+        assert!(out2.first().is_some_and(|w| w.text == "\n\n"), "Ready? | iPhone did not break: {out2:?}");
+
+        // 3. Same-piece "Ready? iPhone" inside format_piece must also preserve the sentence boundary.
+        let mut st3 = ParaState::new();
+        st3.format_piece(&para, intro1, &[], "en");
+        let same_piece = mk("Here is a second long sentence pushing total length well past three hundred characters on its own and asking Ready? iPhone sales rose sharply.");
+        let out3 = st3.format_piece(&para, same_piece, &[], "en");
+        let iphone_pos = out3.iter().position(|w| w.text == "iPhone").expect("iPhone word present");
+        assert!(iphone_pos > 0 && out3[iphone_pos - 1].text == "\n\n", "in-piece Ready? iPhone did not break: {out3:?}");
     }
 
     #[test]
@@ -1092,10 +1381,21 @@ mod tests {
             joined_batch.contains("если вы пользуетесь,"),
             "batch mode broke mid-sentence: {joined_batch}"
         );
-        // 3. Ellipsis and lowercase-after-dot must not split sentences
+        // 3. Ellipsis, lowercase-after-dot, and honorific/initial abbreviations must not split sentences
         assert!(!is_sent_end("ну..."));
         assert!(!is_sent_end("ну…"));
         let s = split_into_sentences(mk("Мы используем т.е. обычную модель. Затем переходим дальше."));
         assert_eq!(s.len(), 2);
+        let s_en = split_into_sentences(mk("Dr. Smith met Prof. Pamela and Mrs. Craig from the U.S. Army in St. Louis. Then J. K. Rowling spoke."));
+        assert_eq!(s_en.len(), 2, "abbreviation split bug: {:?}", s_en.iter().map(|v| join_words(v)).collect::<Vec<_>>());
+        // Multi-dot initialism at actual sentence end before a clause starter still splits cleanly
+        let s_us = split_into_sentences(mk("He moved to the U.S. Then he retired."));
+        assert_eq!(s_us.len(), 2);
+        // Hard terminal punctuation (? / !) splits even before lowercase-initial brands like iPhone / eBay
+        let s_brand = split_into_sentences(mk("Ready? iPhone sales rose. Wait! eBay launched too."));
+        assert_eq!(s_brand.len(), 4, "brand after ?/! bug: {:?}", s_brand.iter().map(|v| join_words(v)).collect::<Vec<_>>());
+        // Russian city/title abbreviations before capitalized proper nouns
+        let s_ru = split_into_sentences(mk("Конференция прошла в г. Москва под руководством проф. Иванова. Итоги подвели вечером."));
+        assert_eq!(s_ru.len(), 2);
     }
 }

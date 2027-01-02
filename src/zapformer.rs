@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
 use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, gemm_attn_qk, gemm_attn_wv, ln, map, sigmoid, sigmoid_inplace};
-use crate::model::{Data, R, SHAPE, Tensors};
+use crate::model::{Data, R, SHAPE, Tensors, dim_prod};
 use crate::pool::{any, copy, give, zeros};
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
@@ -23,7 +23,7 @@ fn softplus(x: f32) -> f32 {
 
 /// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
 fn swash(x: &mut [f32]) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let x = {
         let n = x.len() / 4 * 4;
         crate::kernels::swash4(&mut x[..n]);
@@ -34,7 +34,7 @@ fn swash(x: &mut [f32]) {
 
 /// SiLU(x) = x * sigmoid(x), in place.
 fn silu(x: &mut [f32]) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let x = {
         let n = x.len() / 4 * 4;
         crate::kernels::silu4(&mut x[..n]);
@@ -231,7 +231,7 @@ impl ZapEmbed {
     fn load(w: &mut Tensors, d0: usize) -> R<Self> {
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
-        if od.first() != Some(&d0) || od[1..].iter().product::<usize>() != ok {
+        if od.first() != Some(&d0) || dim_prod(&od[1..]) != Some(ok) {
             return Err(SHAPE);
         }
         let perm = |p: usize| (p % C3) * FW + p / C3;
@@ -767,7 +767,7 @@ impl ZapEncoder {
             let full_dim = d0.checked_mul(ds).ok_or(SHAPE)?;
             // Load proj.weight once as f32 (or dequantized) and pack BOTH proj and proj_t
             let (pd_dims, pdata) = w.take(&crate::compat::cat2(&base, ".proj.weight"))?;
-            if pd_dims.first() != Some(&dim) || pd_dims[1..].iter().product::<usize>() != full_dim {
+            if pd_dims.first() != Some(&dim) || dim_prod(&pd_dims[1..]) != Some(full_dim) {
                 return Err(SHAPE);
             }
             let (proj, proj_t) = match pdata {
@@ -813,7 +813,7 @@ impl ZapEncoder {
             stacks.push(ZapStack { ds, dim, proj, proj_t, input_scale, residual_scales, layers });
         }
 
-        if ds_max % out_ds != 0 {
+        if ds_max % out_ds != 0 || stacks.iter().any(|s| ds_max % s.ds != 0) {
             return Err(SHAPE);
         }
         let out_norm = RmsNorm::load(w, "encoder.out_norm")?;
@@ -825,7 +825,7 @@ impl ZapEncoder {
     /// Encode fbank features `(t x 80)` -> `(t_out x enc_dim)`.
     /// `chunk_size == 0` runs full-context; `chunk_size > 0` runs causal chunked streaming with `left_frames`.
     pub fn encode(&self, feats: &[f32], t: usize, lang_vec: &[f32], chunk_size: usize, left_frames: usize) -> (Vec<f32>, usize) {
-        if t < 7 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
+        if t < 9 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
             return (Vec::new(), 0);
         }
         let (mut e, tc) = self.embed.forward(feats, t);
@@ -856,5 +856,130 @@ impl ZapEncoder {
         e.truncate(t_out * enc_dim);
         self.out_norm.apply(&mut e, enc_dim);
         (e, t_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_zap_tzf(ds_list: &[i32], out_ds: i32) -> Vec<u8> {
+        let d0 = 4usize;
+        let dim = 4usize;
+        let mut b = b"TZF7".to_vec();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let mut cfgs: Vec<(alloc::string::String, i32)> = vec![
+            ("arch".into(), 1),
+            ("n_stacks".into(), ds_list.len() as i32),
+            ("output_downsampling_factor".into(), out_ds),
+        ];
+        for (s, &ds) in ds_list.iter().enumerate() {
+            let k = |name: &str| crate::compat::cat_idx(&crate::compat::cat2(name, "."), s, "");
+            cfgs.push((k("encoder_dim"), dim as i32));
+            cfgs.push((k("num_encoder_layers"), 1));
+            cfgs.push((k("downsampling_factor"), ds));
+            cfgs.push((k("num_heads"), 1));
+            cfgs.push((k("query_head_dim"), 4));
+            cfgs.push((k("value_head_dim"), 4));
+            cfgs.push((k("pos_head_dim"), 4));
+            cfgs.push((k("cnn_module_kernel"), 0));
+        }
+        b.extend_from_slice(&(cfgs.len() as u32).to_le_bytes());
+        for (k, v) in &cfgs {
+            push_str(&mut b, k);
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut tensors: Vec<(alloc::string::String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut add_t = |name: &str, dims: Vec<usize>, val: f32| {
+            let n: usize = dims.iter().product();
+            tensors.push((name.into(), dims, vec![val; n]));
+        };
+        for (s, &ds) in ds_list.iter().enumerate() {
+            let ds = ds as usize;
+            let base = crate::compat::cat_idx("encoder.encoders.", s, "");
+            let p = crate::compat::cat2(&base, ".layers.0");
+            add_t(&crate::compat::cat2(&base, ".proj.weight"), vec![dim, d0 * ds], 0.0);
+            add_t(&crate::compat::cat2(&base, ".input_scale"), vec![1], 1.0);
+            add_t(&crate::compat::cat2(&base, ".residual_scales"), vec![2], 1.0);
+            add_t(&crate::compat::cat2(&p, ".feed_forward1.in_proj.weight"), vec![4, dim], 0.0);
+            add_t(&crate::compat::cat2(&p, ".feed_forward1.in_proj.bias"), vec![4], 0.0);
+            add_t(&crate::compat::cat2(&p, ".feed_forward1.out_proj.weight"), vec![dim, 4], 0.0);
+            add_t(&crate::compat::cat2(&p, ".feed_forward1.out_proj.bias"), vec![dim], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.in_norm.scale"), vec![1], 1.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.in_norm.eps"), vec![1], 1e-5);
+            add_t(&crate::compat::cat2(&p, ".self_attn.qkp_in_proj.weight"), vec![12, dim], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.qkp_in_proj.bias"), vec![12], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.rel_pos.weight"), vec![4, 2 * NUM_FREQS], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.vg_in_proj.weight"), vec![12, dim], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.vg_in_proj.bias"), vec![12], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.weighted_mean.weights"), vec![4], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.out_proj.weight"), vec![dim, 4], 0.0);
+            add_t(&crate::compat::cat2(&p, ".self_attn.out_proj.bias"), vec![dim], 0.0);
+            add_t(&crate::compat::cat2(&p, ".norm.scale"), vec![1], 1.0);
+            add_t(&crate::compat::cat2(&p, ".norm.offset"), vec![1], 0.0);
+            add_t(&crate::compat::cat2(&p, ".norm.ballast_rms"), vec![1], 1.0);
+            add_t(&crate::compat::cat2(&p, ".norm.ballast_frames"), vec![1], 1.0);
+        }
+        add_t("encoder.out_norm.scale", vec![1], 1.0);
+        add_t("encoder.out_norm.eps", vec![1], 1e-5);
+        add_t("encoder_embed.conv.0.weight", vec![16, 1, 3, 3], 0.0);
+        add_t("encoder_embed.conv.0.bias", vec![16], 0.0);
+        add_t("encoder_embed.conv.3.weight", vec![64, 16, 3, 3], 0.0);
+        add_t("encoder_embed.conv.3.bias", vec![64], 0.0);
+        add_t("encoder_embed.conv.5.weight", vec![C3, 64, 3, 3], 0.0);
+        add_t("encoder_embed.conv.5.bias", vec![C3], 0.0);
+        add_t("encoder_embed.convnext.depthwise_conv.weight", vec![C3, 1, 7, 7], 0.0);
+        add_t("encoder_embed.convnext.depthwise_conv.bias", vec![C3], 0.0);
+        add_t("encoder_embed.convnext.pointwise_conv1.weight", vec![4, C3], 0.0);
+        add_t("encoder_embed.convnext.pointwise_conv1.bias", vec![4], 0.0);
+        add_t("encoder_embed.convnext.pointwise_conv2.weight", vec![C3, 4], 0.0);
+        add_t("encoder_embed.convnext.pointwise_conv2.bias", vec![C3], 0.0);
+        add_t("encoder_embed.out.weight", vec![d0, FW * C3], 0.0);
+        add_t("encoder_embed.out.bias", vec![d0], 0.0);
+
+        b.extend_from_slice(&(tensors.len() as u32).to_le_bytes());
+        for (name, dims, vals) in &tensors {
+            push_str(&mut b, name);
+            b.push(0);
+            b.push(dims.len() as u8);
+            for &d in dims {
+                b.extend_from_slice(&(d as u32).to_le_bytes());
+            }
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn encode_handles_short_feature_counts_without_underflow() {
+        let raw = build_zap_tzf(&[1, 2], 2);
+        let mut t = Tensors::parse(&raw).unwrap();
+        let enc = ZapEncoder::load(&mut t).unwrap();
+        let lv = vec![0.0f32; enc.d0];
+        for frames in 0..9 {
+            let (out, n) = enc.encode(&vec![0.0f32; frames * 80], frames, &lv, 0, 0);
+            assert!(out.is_empty() && n == 0, "t={frames}: expected empty, got n={n}");
+        }
+        let (out, n) = enc.encode(&vec![0.0f32; 9 * 80], 9, &lv, 0, 0);
+        assert_eq!(n, 1);
+        assert_eq!(out.len(), enc.enc_dim);
+    }
+
+    #[test]
+    fn load_rejects_non_dividing_stack_downsampling_factors() {
+        let raw = build_zap_tzf(&[3, 4], 2);
+        let mut t = Tensors::parse(&raw).unwrap();
+        assert!(ZapEncoder::load(&mut t).is_err());
     }
 }

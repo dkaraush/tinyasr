@@ -81,13 +81,15 @@ int32_t tinylid_restrict(const TinylidModel *m, const float *probs, const char *
 int32_t tinylid_set_vad(TinylidModel *m, const uint8_t *vad, size_t len);
 
 /* Only the speech in mono 16 kHz float audio, as Silero VAD hears it (music, noise and silence left out; 200 ms kept
-   around each stretch of speech, stretches under 250 ms dropped), end to end in out (n floats at most, not audio
-   itself): what to hand to tinylid_predict, so it hears a language and not what's around it. The result's length /
-   16000 is how much speech there is. Returns how many samples were written, or -1 without tinylid_set_vad (or with a
-   NULL pointer). ~1.3 ms per second of audio on a phone's big core, on the calling thread. */
+   around each stretch of speech, stretches under 250 ms dropped), end to end in out (n floats at most, must not
+   overlap audio): what to hand to tinylid_predict, so it hears a language and not what's around it. The result's
+   length / 16000 is how much speech there is. Returns how many samples were written, or -1 without tinylid_set_vad
+   (or with a NULL, misaligned, or overlapping pointer). ~1.3 ms per second of audio on a phone's big core, on the
+   calling thread. */
 int64_t tinylid_speech(const TinylidModel *m, const float *audio, size_t n, float *out);
 
-/* Whisper/Ear log-mel input of the first 30 s: out must hold 80 * 3000 floats (mel-major). */
+/* Whisper/Ear log-mel input of the first 30 s: out must hold 80 * 3000 floats (mel-major).
+   Returns 0, or -1 if the model's mel count is not 80 (or a pointer is NULL / the rate is bad). */
 int32_t tinylid_log_mel(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                         float *out);
 

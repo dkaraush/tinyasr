@@ -8,7 +8,7 @@
 //!   as icefall's `streaming_forward` and the sherpa-onnx export do.
 
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -70,6 +70,7 @@ pub struct Tensors<'a> {
     t: BTreeMap<String, (Vec<usize>, TensorMeta)>,
     src: Source<'a>,
     pub pieces: Vec<String>,
+    pnc_slice: Option<(u64, usize)>, // TZF8: optional embedded TPNC1+TVOC blob (offset, length)
 }
 
 /// A tensor as stored: f32 values, or integer codes with one scale per `group` weights of a row (TZF2).
@@ -125,7 +126,7 @@ impl Data<'_> {
             Data::F32(v) => v,
             Data::Int(q) => {
                 let n = dims[0];
-                let k: usize = dims[1..].iter().product();
+                let k = dim_prod(&dims[1..]).unwrap_or(0);
                 let mut out = Vec::with_capacity(n * k);
                 for r in 0..n {
                     for c in 0..k {
@@ -167,6 +168,11 @@ const TRUNCATED: &str = "model file: truncated";
 const BAD: &str = "model file: corrupted tensor header";
 const MISSING: &str = "model file: a tensor is missing (corrupted or wrong version?)";
 pub(crate) const SHAPE: &str = "model file: a tensor has an unexpected shape (corrupted or wrong version?)";
+
+/// Product of trailing tensor dims, `None` when it overflows `usize`.
+pub(crate) fn dim_prod(d: &[usize]) -> Option<usize> {
+    d.iter().try_fold(1usize, |a, &x| a.checked_mul(x))
+}
 const SETTING: &str = "model file: a setting is missing or out of range (corrupted or wrong version?)";
 
 enum Cursor<'a> {
@@ -181,6 +187,13 @@ impl<'a> Cursor<'a> {
             Cursor::Bytes(_, p) => *p as u64,
             #[cfg(feature = "std")]
             Cursor::File(_, p, _) => *p,
+        }
+    }
+    fn remaining(&self) -> u64 {
+        match self {
+            Cursor::Bytes(b, p) => (b.len() - *p) as u64,
+            #[cfg(feature = "std")]
+            Cursor::File(_, p, len) => len - *p,
         }
     }
     fn read_exact(&mut self, dst: &mut [u8]) -> R<()> {
@@ -288,17 +301,20 @@ impl<'a> Tensors<'a> {
     fn parse_cursor(mut r: Cursor<'a>) -> R<Tensors<'a>> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
-        let (v2, v3) = match &magic {
-            b"TZF1" => (false, false),
-            b"TZF2" => (true, false),
+        let (v2, v3, v8) = match &magic {
+            b"TZF1" => (false, false, false),
+            b"TZF2" => (true, false, false),
             // TZF4 (tinyasr 4): TZF3 + lang_dec (a version 3 library refuses it); TZF5 (tinyasr 5): may set
             // "first_block_all" = 0, which a version 4 library would ignore and decode wrongly, so it refuses TZF5;
             // TZF6 (tinyasr 6): the writing rules "lang.K.units" / "lang.K.ends" / "lang.K.trim" (Chinese: one unit per
             // character, 。？！ end a sentence), which a version 5 library would ignore (a sentence as one word);
             // TZF7 (tinyasr 7): optional VAD speech thresholds "vad_on" / "vad_off" (e.g. Arabic: ultra-soft 0.10 / 0.06),
-            // which a version 6 library would ignore
-            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true),
-            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)"),
+            // which a version 6 library would ignore;
+            // TZF8 (tinyasr 11): TZF7 + optional embedded PnC (.tpnc) model right after `pieces`: `<u32 pnc_len>`
+            // followed by exact `pnc_len` bytes of a self-contained TPNC1+TVOC blob (or 0 / EOF if absent).
+            b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => (true, true, false),
+            b"TZF8" => (true, true, true),
+            _ => return Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7/TZF8)"),
         };
         let mut cfg = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -348,7 +364,18 @@ impl<'a> Tensors<'a> {
             t.insert(k, (dims, TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
         }
         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
-        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces })
+        let mut pnc_slice = None;
+        if v8 {
+            let pnc_len = r.u32()?;
+            if pnc_len > 0 {
+                let off = r.skip(pnc_len)?;
+                pnc_slice = Some((off, pnc_len));
+            }
+            if r.remaining() != 0 {
+                return Err("model file: trailing bytes after TZF8 PnC section");
+            }
+        }
+        Ok(Tensors { cfg, text, t, src: r.into_source(), pieces, pnc_slice })
     }
 
     /// A setting, which must lie in lo..=hi.
@@ -419,7 +446,7 @@ impl<'a> Tensors<'a> {
     pub(crate) fn conv_linear(&mut self, k: &str, cout: usize, cin: usize) -> R<Linear> {
         let kk = 9 * cin;
         let (d, data) = self.take(&crate::compat::cat2(k, ".weight"))?;
-        if d.first() != Some(&cout) || d[1..].iter().product::<usize>() != kk {
+        if d.first() != Some(&cout) || dim_prod(&d[1..]) != Some(kk) {
             return Err(SHAPE);
         }
         let b = Some(self.vec(&crate::compat::cat2(k, ".bias"), cout)?);
@@ -442,7 +469,7 @@ impl<'a> Tensors<'a> {
     fn linear_named(&mut self, name: &str, bias: Option<&str>, n: Option<usize>, kk: usize) -> R<Linear> {
         let (d, data) = self.take(name)?;
         let rows = *d.first().ok_or(SHAPE)?;
-        let cols: usize = d[1..].iter().product();
+        let cols = dim_prod(&d[1..]).ok_or(SHAPE)?;
         if rows == 0 || n.is_some_and(|n| n != rows) || cols != kk || kk == 0 {
             return Err(SHAPE);
         }
@@ -479,7 +506,7 @@ fn swoosh_r(x: &mut [f32]) {
 
 /// softplus(v - shift) - 0.08 v - c, in place.
 fn swoosh(x: &mut [f32], shift: f32, c: f32) {
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let x = {
         let n = x.len() / 4 * 4;
         crate::kernels::swoosh4(&mut x[..n], shift, c);
@@ -1124,6 +1151,9 @@ impl Embed {
 
 // ---------------------------------------------------------------------------------------------- model
 
+/// Upper bound on beam width to prevent excessive allocations from untrusted inputs.
+pub(crate) const MAX_BEAM: usize = 64;
+
 /// A recognized token: vocabulary id, output frame (40 ms) and log-probability.
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
@@ -1133,10 +1163,212 @@ pub struct Token {
 }
 
 
+/// Bitmask of languages (`n_langs <= 256`): bit `k` is set iff language `k` may emit the row.
+type Langs = [u64; 4];
+
+#[inline(always)]
+fn has_lang(m: &Langs, k: usize) -> bool {
+    (m[k / 64] >> (k % 64)) & 1 != 0
+}
+
+struct Block {
+    mask: Langs,             // unmerged blocks: languages using every row in `ids`
+    ids: Vec<u32>,
+    lin: Linear,
+    sig: Option<Vec<Langs>>, // merged block only: per-row allowed-language bitmask
+}
+
+/// Joiner output rows stored once, grouped by the set of languages allowed to emit each row.
+/// Memory never multiplies by `n_langs`, and decoding only runs the blocks a language uses.
+struct JoinerOut {
+    blocks: Vec<Block>,
+    n: usize,
+}
+
+/// One language's view of [`JoinerOut`], built once per decode call.
+struct LangOut<'a> {
+    ids: Vec<u32>,
+    parts: Vec<(&'a Block, Option<Vec<u32>>)>, // `Some(pos)` selects positions inside a merged block
+}
+
+impl LangOut<'_> {
+    fn apply(&self, x: &[f32], m: usize) -> Vec<f32> {
+        if let [(b, None)] = self.parts.as_slice() {
+            return b.lin.apply(x, m);
+        }
+        if m == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(m * self.ids.len());
+        if m == 1 {
+            for (b, keep) in &self.parts {
+                let lg = b.lin.apply(x, 1);
+                match keep {
+                    None => out.extend_from_slice(&lg),
+                    Some(pos) => out.extend(pos.iter().map(|&j| lg[j as usize])),
+                }
+            }
+            return out;
+        }
+        let pouts: Vec<(Vec<f32>, usize)> = self.parts.iter().map(|(b, _)| (b.lin.apply(x, m), b.ids.len())).collect();
+        for r in 0..m {
+            for ((lg, stride), (_, keep)) in pouts.iter().zip(&self.parts) {
+                let row = &lg[r * stride..(r + 1) * stride];
+                match keep {
+                    None => out.extend_from_slice(row),
+                    Some(pos) => out.extend(pos.iter().map(|&j| row[j as usize])),
+                }
+            }
+        }
+        out
+    }
+}
+
+fn build_joiner_subset(jw: &Result<Ints<'_>, Vec<f32>>, jb: &[f32], ids: &[u32], jdim: usize) -> Linear {
+    let lw = match jw {
+        Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
+        Err(jw) => {
+            let mut rows = Vec::with_capacity(ids.len() * jdim);
+            for &i in ids {
+                rows.extend_from_slice(&jw[i as usize * jdim..(i as usize + 1) * jdim]);
+            }
+            Weight::F32(Packed::from_rows(&rows, ids.len(), jdim))
+        }
+    };
+    let b = ids.iter().map(|&i| jb[i as usize]).collect();
+    Linear { w: lw, b: Some(b) }
+}
+
+impl JoinerOut {
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        n: usize,
+        vocab: usize,
+        jdim: usize,
+        shared: usize,
+        size: usize,
+        first_all: bool,
+        langs: &[LangInfo],
+        pieces: &[String],
+        jw: &Result<Ints<'_>, Vec<f32>>,
+        jb: &[f32],
+    ) -> R<JoinerOut> {
+        let total = n.checked_mul(size).and_then(|ns| shared.checked_add(ns)).ok_or(SHAPE)?;
+        if n == 0 || n > 256 || langs.len() != n || shared + size == 0 || total > vocab || u32::try_from(total).is_err() {
+            return Err(SHAPE);
+        }
+        let mut all: Langs = [0; 4];
+        let mut owners: BTreeMap<char, Langs> = BTreeMap::new();
+        for (k, l) in langs.iter().enumerate() {
+            all[k / 64] |= 1u64 << (k % 64);
+            for c in l.own.chars() {
+                owners.entry(c).or_default()[k / 64] |= 1u64 << (k % 64);
+            }
+        }
+        let sig = |i: usize| -> Langs {
+            let mut m = if i < shared || (first_all && i < shared + size) {
+                all
+            } else {
+                let k = (i - shared) / size;
+                let mut b = [0u64; 4];
+                b[k / 64] = 1u64 << (k % 64);
+                b
+            };
+            if !owners.is_empty() {
+                if let Some(p) = pieces.get(i) {
+                    for c in p.chars() {
+                        if let Some(o) = owners.get(&c) {
+                            for w in 0..4 {
+                                m[w] &= o[w];
+                            }
+                        }
+                    }
+                }
+            }
+            m
+        };
+        if sig(0) != all {
+            return Err(SHAPE); // the blank (0) is every language's first output
+        }
+
+        let mut by: BTreeMap<Langs, Vec<u32>> = BTreeMap::new();
+        for i in 0..total {
+            let m = sig(i);
+            if m != [0; 4] {
+                by.entry(m).or_default().push(i as u32);
+            }
+        }
+        let mut groups: Vec<(Langs, Vec<u32>)> = by.into_iter().collect();
+        groups.sort_by_key(|(_, g)| g[0]); // the blank's group (starting with 0) first
+
+        let rows: usize = groups.iter().map(|(_, g)| g.len()).sum();
+        let padded: usize = groups.iter().map(|(_, g)| g.len().next_multiple_of(16)).sum();
+        let merge = groups.len() > 64 || padded > 2 * rows.next_multiple_of(16);
+        let blocks = if merge {
+            let mut ids: Vec<u32> = groups.into_iter().flat_map(|(_, g)| g).collect();
+            ids.sort_unstable();
+            let row_sigs: Vec<Langs> = ids.iter().map(|&i| sig(i as usize)).collect();
+            let lin = build_joiner_subset(jw, jb, &ids, jdim);
+            vec![Block { mask: [0; 4], ids, lin, sig: Some(row_sigs) }]
+        } else {
+            groups
+                .into_iter()
+                .map(|(mask, ids)| Block {
+                    lin: build_joiner_subset(jw, jb, &ids, jdim),
+                    mask,
+                    ids,
+                    sig: None,
+                })
+                .collect()
+        };
+        Ok(JoinerOut { blocks, n })
+    }
+
+    fn lang(&self, k: usize) -> LangOut<'_> {
+        assert!(k < self.n);
+        let mut ids = Vec::new();
+        let mut parts = Vec::new();
+        for b in &self.blocks {
+            match &b.sig {
+                None => {
+                    if has_lang(&b.mask, k) {
+                        ids.extend_from_slice(&b.ids);
+                        parts.push((b, None));
+                    }
+                }
+                Some(row_sigs) => {
+                    let mut keep = Vec::new();
+                    for (j, s) in row_sigs.iter().enumerate() {
+                        if has_lang(s, k) {
+                            keep.push(j as u32);
+                            ids.push(b.ids[j]);
+                        }
+                    }
+                    if !keep.is_empty() {
+                        let filter = (keep.len() != b.ids.len()).then_some(keep);
+                        parts.push((b, filter));
+                    }
+                }
+            }
+        }
+        LangOut { ids, parts }
+    }
+
+    fn ids_opt(&self, k: usize) -> Option<Vec<u32>> {
+        (k < self.n).then(|| self.lang(k).ids)
+    }
+
+    #[cfg(test)]
+    fn padded_rows(&self) -> usize {
+        self.blocks.iter().map(|b| b.lin.n().next_multiple_of(16)).sum()
+    }
+}
+
 struct Joiner {
     enc: Linear,
     dec: Linear,
-    out: Vec<(Linear, Vec<u32>)>, // per language: output rows of the allowed ids (shared + English + own), the ids
+    out: JoinerOut,
 }
 
 /// End-of-turn head (eou_head.py): P(the speaker has finished) from the second pass's last `HEAD_K` encoder frames
@@ -1239,6 +1471,17 @@ impl Lstm {
     }
 }
 
+/// The decoder context before the first token: a zero row, as training pads it (`F.pad`).
+const NO_TOKEN: u32 = u32::MAX;
+
+fn start_context(context: usize) -> Vec<u32> {
+    let mut ctx = vec![NO_TOKEN; context];
+    if context > 0 {
+        ctx[context - 1] = 0;
+    }
+    ctx
+}
+
 /// The decoder's token embeddings (vocabulary x d): f32, or int8 rows with one scale each (as in the file).
 enum Emb {
     F32(Vec<f32>, usize),
@@ -1258,6 +1501,13 @@ impl Emb {
 
     /// Writes the embedding of token `id` into `out[..d]`.
     fn row_into(&self, id: u32, out: &mut [f32]) {
+        if id == NO_TOKEN {
+            let d = match self {
+                Emb::F32(_, d) | Emb::I8 { d, .. } => *d,
+            };
+            out[..d].fill(0.0);
+            return;
+        }
         let id = id as usize;
         match self {
             Emb::F32(v, d) => out[..*d].copy_from_slice(&v[id * d..(id + 1) * d]),
@@ -1324,6 +1574,7 @@ struct DecConv2 {
 
 pub struct Model {
     head: Option<Head>,
+    pub(crate) pnc: Option<crate::tpnc::Tpnc>,
     embed: Option<Embed>,
     stacks: Vec<Stack>,
     out_down: Vec<f32>,
@@ -1344,6 +1595,7 @@ pub struct Model {
     pub left: usize,
     pub chunk: usize,
     pub pieces: Vec<String>,
+    blocks: (u32, u32), // token ids: how many are shared by all languages, then how many each language has of its own
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
     /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
@@ -1358,6 +1610,7 @@ pub struct Model {
 pub struct LangInfo {
     pub code: String,
     /// `code` NUL-terminated (the C API hands it out).
+    #[cfg_attr(not(feature = "c-api"), allow(dead_code))]
     pub code0: String,
     /// The full stop a sentence gets when the model wrote none.
     pub full_stop: char,
@@ -1367,9 +1620,9 @@ pub struct LangInfo {
     pub own: String,
     /// The timed units of a word ("lang.K.units": "word", "char", "khmer"; the TZF3 "lang.K.syllables" = 1 is Khmer).
     pub units: Units,
-    /// Marks that end a sentence besides . ? ! … ។ ؟ ("lang.K.ends", Chinese 。？！).
+    /// Marks that end a sentence besides . ? ! … ។ ؟ । ။ ։ 。 ። ፧ ("lang.K.ends", Chinese 。？！).
     pub ends: String,
-    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ("lang.K.trim", Chinese ，、；：).
+    /// Trailing marks dropped before an added full stop besides , ; : — – - ، ؛ ፣ ፤ ፥ ፦ ፡ ("lang.K.trim", Chinese ，、；：).
     pub trim: String,
 }
 
@@ -1385,6 +1638,11 @@ pub enum Units {
 }
 
 impl LangInfo {
+    /// Turkish and Azerbaijani: i / İ and ı / I are two letters, not one (see `text::lower`, `text::upper`).
+    pub(crate) fn dotted_i(&self) -> bool {
+        crate::text::is_dotted_i(&self.code)
+    }
+
     pub(crate) fn new(code: &str) -> LangInfo {
         LangInfo { code: code.into(), code0: crate::compat::cat2(code, "\0"), full_stop: '.', quotes: None, own: String::new(), units: Units::Word,
                    ends: String::new(), trim: String::new() }
@@ -1426,7 +1684,16 @@ fn file_langs(w: &Tensors, n: usize) -> R<Vec<LangInfo>> {
         .map(|k| {
             let code = w.text.get(&crate::compat::cat_idx("lang.", k, "")).filter(|c| !c.is_empty()).ok_or(SETTING)?;
             let mut l = LangInfo::new(code);
-            l.full_stop = one(k, "full_stop").unwrap_or('.');
+            let default_stop = if code
+                .split(['-', '_'])
+                .next()
+                .is_some_and(|b| b.eq_ignore_ascii_case("am") || b.eq_ignore_ascii_case("ti"))
+            {
+                '።'
+            } else {
+                '.'
+            };
+            l.full_stop = one(k, "full_stop").unwrap_or(default_stop);
             l.quotes = w.text.get(&crate::compat::cat_idx("lang.", k, ".quotes")).and_then(|q| {
                 let mut c = q.chars();
                 Some((c.next()?, c.next()?))
@@ -1591,7 +1858,7 @@ impl Model {
         // front end: im2col weights stay PyTorch (cout, cin*9); `out` takes (f, c) instead of (c, f)
         let (od, odata) = w.take("encoder_embed.out.weight")?;
         let ok = FW * C3;
-        if od.first() != Some(&d0) || od[1..].iter().product::<usize>() != ok {
+        if od.first() != Some(&d0) || dim_prod(&od[1..]) != Some(ok) {
             return Err(SHAPE);
         }
         // column f * C3 + c reads PyTorch's c * FW + f
@@ -1628,8 +1895,8 @@ impl Model {
         let lang_vec = (0..n).map(|k| le[k * d0..(k + 1) * d0].to_vec()).collect();
         // decoder: embedding (vocabulary x dec_dim, dec_dim in groups of 4) and its convolution over `context` tokens
         let (dd, demb) = w.take("decoder.embedding.weight")?;
-        let dec_dim: usize = dd.get(1..).map_or(0, |r| r.iter().product());
-        if dd.len() < 2 || dec_dim == 0 || dec_dim % 4 != 0 || dd[0] == 0 {
+        let dec_dim = dd.get(1..).and_then(dim_prod).unwrap_or(0);
+        if dd.len() < 2 || dec_dim == 0 || dec_dim > 4096 || dec_dim % 4 != 0 || dd[0] == 0 {
             return Err(SHAPE);
         }
         let dec_emb = match demb {
@@ -1650,7 +1917,8 @@ impl Model {
         } else {
             context
         };
-        let dec_conv_raw = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        let dec_conv_len = dec_dim.checked_mul(4).and_then(|v| v.checked_mul(k1)).ok_or(SHAPE)?;
+        let dec_conv_raw = w.vec("decoder.conv.weight", dec_conv_len)?;
         // Pack dec_conv into ((g * k1 + k) * 4 + i) * 4 + (o % 4) when dec_dim % 4 == 0 for fast NEON 4x4 grouped conv.
         let dec_conv = if dec_dim % 4 == 0 {
             let ng = dec_dim / 4;
@@ -1698,7 +1966,7 @@ impl Model {
         let jdim = enc.n();
         let (jd, jdata) = w.take("joiner.output_linear.weight")?;
         let vocab = jd.first().copied().unwrap_or(0);
-        if vocab == 0 || jd[1..].iter().product::<usize>() != jdim || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
+        if vocab == 0 || dim_prod(&jd[1..]) != Some(jdim) || shared + size == 0 || shared + n * size > vocab || vocab > dd[0] {
             return Err(SHAPE);
         }
         // int8 rows stay int8 (multiplied in f32: `QuantF`)
@@ -1707,42 +1975,10 @@ impl Model {
             data => Err(data.f32(&jd)),
         };
         let jb = w.vec("joiner.output_linear.bias", vocab)?;
-        let (shared, size) = (shared as u32, size as u32);
         // "first_block_all" (TZF5, 2026-11-23, fr-de): 0 = block 0 is the first language's own, not English for every
         // language (the fr-de model has no English block: its de must not write fr pieces); absent or 1: as before
         let first_all = w.cfg.get("first_block_all").is_none_or(|&v| v != 0);
-        let out = (0..n as u32)
-            .map(|k| {
-                // shared block + English + the language's own block; a piece with a letter another language owns (ґ:
-                // Ukrainian; TZF6 Chinese: zh owns the Simplified-only characters, zh_tw the Traditional-only ones, so
-                // each code writes one script) only for the languages that own it
-                let mine: BTreeSet<char> = langs[k as usize].own.chars().collect();
-                let theirs: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).filter(|c| !mine.contains(c)).collect();
-                let first = if first_all || k == 0 { shared + size } else { shared };
-                let mut ids: Vec<u32> = (0..first).collect();
-                if k != 0 {
-                    ids.extend(shared + k * size..shared + (k + 1) * size);
-                }
-                if !theirs.is_empty() {
-                    ids.retain(|&i| !w.pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
-                }
-                let lw = match &jw {
-                    Ok(q) => Weight::I8(QuantF::new(ids.len(), jdim, |j, p| q.code(ids[j] as usize, p), |j| q.scale(ids[j] as usize, 0))),
-                    Err(jw) => {
-                        let mut rows = Vec::with_capacity(ids.len() * jdim);
-                        for &i in &ids {
-                            rows.extend_from_slice(&jw[i as usize * jdim..(i as usize + 1) * jdim]);
-                        }
-                        Weight::F32(Packed::from_rows(&rows, ids.len(), jdim))
-                    }
-                };
-                let b = ids.iter().map(|&i| jb[i as usize]).collect();
-                (Linear { w: lw, b: Some(b) }, ids)
-            })
-            .collect::<Vec<_>>();
-        if out.iter().any(|(_, ids)| ids.first() != Some(&0)) {
-            return Err(SHAPE); // the blank (0) is every language's first output
-        }
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, first_all, &langs, &w.pieces, &jw, &jb)?;
         let joiner = Joiner { enc, dec: w.linear("joiner.decoder_proj", true, Some(jdim), dec_dim)?, out };
         let dur = if w.has("joiner.duration_linear.weight") { Some(w.linear("joiner.duration_linear", true, None, jdim)?) } else { None };
         if dur.as_ref().is_some_and(|d| d.n() < 2) {
@@ -1764,9 +2000,17 @@ impl Model {
             None
         };
         let head = Head::load(&mut w, enc_dim, dec_dim)?;
+        let pnc = match w.pnc_slice {
+            Some((off, len)) => {
+                let raw = w.src.read_slice(off, len)?;
+                Some(crate::tpnc::Tpnc::from_bytes(&raw)?)
+            }
+            None => None,
+        };
         let (vad_on, vad_off) = vad_thresholds(&w.text)?;
         Ok(Model {
             head,
+            pnc,
             embed,
             stacks,
             out_down,
@@ -1785,6 +2029,7 @@ impl Model {
             left,
             chunk,
             pieces: core::mem::take(&mut w.pieces),
+            blocks: (shared as u32, size as u32),
             langs,
             vad_on,
             vad_off,
@@ -2099,7 +2344,8 @@ impl Model {
         }
         let ep = self.joiner.enc.apply(enc, t);
         let jd = self.joiner.enc.n();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut toks = Vec::new();
         let mut h = vec![0.0; jd];
         for i in 0..t {
@@ -2123,14 +2369,20 @@ impl Model {
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
     pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, &self.spelling(lang)?, sources, score, &self.langs.get(lang)?.code)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
-        let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        crate::context::ContextGraph::from_phrases(&self.pieces, &self.spelling(lang)?, phrases, score, &self.langs.get(lang)?.code)
+    }
+
+    /// The token ids a language spells words in: its own block (with the shared one), and all it may write for what that
+    /// cannot (a Latin word in Russian). Spanish has most English pieces twice and never writes the English block's.
+    fn spelling(&self, lang: usize) -> Option<Vec<Vec<u32>>> {
+        let ids = self.joiner.out.ids_opt(lang)?;
+        let (shared, size) = self.blocks;
+        Some(spelling_vocabs(ids, shared, size, lang))
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
@@ -2146,12 +2398,14 @@ impl Model {
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
     ) {
+        let beam = beam.clamp(1, MAX_BEAM);
         for h in hyps.iter_mut() {
             self.ensure_lang(&mut h.dec, lang);
         }
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
         for i in 0..t {
@@ -2218,9 +2472,11 @@ impl Model {
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
     ) -> Vec<Token> {
+        let beam = beam.clamp(1, MAX_BEAM);
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let lsm_into = |v: &[f32], dst: &mut Vec<f32>| {
             let m = v.iter().cloned().fold(f32::MIN, f32::max);
             let lse = crate::kernels::log_sum_exp(v, m);
@@ -2367,7 +2623,8 @@ impl Model {
     fn greedy_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, dec: &mut Decoding, frame0: u32) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let jd = self.joiner.enc.n();
-        let (out, ids) = &self.joiner.out[lang];
+        let out = self.joiner.out.lang(lang);
+        let ids = &out.ids;
         let mut toks = Vec::new();
         let mut h = vec![0.0; jd];
         let argmax = |v: &[f32], from: usize| (from..v.len()).fold(from, |a, j| if v[j] > v[a] { j } else { a });
@@ -2424,12 +2681,20 @@ impl Model {
         Some(self.encode_full(&feats, t, lang))
     }
 
-    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1 (with `ctx`, a beam
+    /// of 2).
     pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
+        let beam = search_width(beam, ctx.is_some());
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
-                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
+                    let best = self.beam_tdt(dur, enc, te, lang, beam, ctx);
+                    // The beam compares whole texts. On a short or cut-off clip the words are spread over many
+                    // spellings, each less likely than writing nothing, so its best can be empty where most of the
+                    // probability is on words. Greedy is cheap next to the beam: its text stays if the beam lost most.
+                    let mut dec = Decoding::new(self, lang);
+                    let greedy = self.greedy_tdt(dur, enc, te, lang, &mut dec, 0);
+                    return if lost_text(&best, &greedy) { greedy } else { best };
                 }
                 let mut hyps = self.start_beam(lang);
                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
@@ -2438,7 +2703,12 @@ impl Model {
                         h.logp += cg.finalize(h.ctx);
                     }
                 }
-                return Model::best(&hyps);
+                let best = Model::best(&hyps);
+                // The one-token-per-frame RNN-T beam can end on the all-blank hypothesis for a whole sentence of
+                // fast speech (seen on 8-28 s pieces of dictation). Greedy is cheap: keep it when the beam lost most.
+                let mut dec = Decoding::new(self, lang);
+                let g = self.greedy(enc, te, lang, &mut dec, 0);
+                return if best.len() * 2 < g.len() { g } else { best };
             }
             let mut dec = Decoding::new(self, lang);
             self.greedy(enc, te, lang, &mut dec, 0)
@@ -2473,7 +2743,7 @@ impl Model {
             let mut last = vec![0.0; HEAD_K * d];
             last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
             let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
-            let mut ctx = vec![0u32; self.context];
+            let mut ctx = start_context(self.context);
             ctx.extend(&ids);
             let mut y = self.decoder_y(&ctx);
             if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
@@ -2493,10 +2763,39 @@ impl Model {
         self.head.is_some()
     }
 
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn clear_head(&mut self) {
+        self.head = None;
+    }
+
+    pub fn has_pnc(&self) -> bool {
+        self.pnc.is_some()
+    }
+
     pub fn stream(&self, lang: usize) -> Stream<'_> {
         Stream::new(self, lang)
     }
 
+}
+
+/// Partition a language's allowed token IDs into own-block-first vocabularies for [`crate::context::ContextGraph`]:
+/// `[shared + own_block, all_allowed]` when the language also has access to block 0 (English), or `[all_allowed]`
+/// otherwise.
+fn spelling_vocabs(ids: Vec<u32>, shared: u32, size: u32, lang: usize) -> Vec<Vec<u32>> {
+    let start = shared + lang as u32 * size;
+    let own: Vec<u32> = ids.iter().copied().filter(|&id| id < shared || id >= start).collect();
+    if own.len() == ids.len() { vec![ids] } else { vec![own, ids] }
+}
+
+/// The beam width to search with: 1 is greedy, which keeps one hypothesis, so a context phrase can't win over it. With
+/// phrases the narrowest beam runs instead.
+fn search_width(beam: usize, phrases: bool) -> usize {
+    if phrases { beam.max(2) } else { beam }
+}
+
+/// Whether a beam search wrote less than half the tokens greedy did.
+fn lost_text(beam: &[Token], greedy: &[Token]) -> bool {
+    beam.len() * 2 < greedy.len()
 }
 
 /// Decoder context (last `context` tokens) and its projected output.
@@ -2513,7 +2812,7 @@ pub struct Decoding {
 
 impl Decoding {
     fn new(m: &Model, lang: usize) -> Decoding {
-        let ctx = vec![0; m.context];
+        let ctx = start_context(m.context);
         let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
         let (mut h, mut c) = (vec![0.0; n], vec![0.0; n]);
         if let Some(l) = &m.lstm {  // training runs the LSTM over [blank] + labels: the start state has seen blank
@@ -2641,7 +2940,7 @@ impl<'m> Stream<'m> {
         if let Some(z) = &m.zap {
             // Sliding causal chunked window for Zapformer live streaming (memory-bounded to ~left_context + chunk)
             let step = 2 * m.chunk;
-            let max_f = 2 * (m.left + m.chunk) + 16;
+            let max_f = 2 * (m.left + m.chunk) + 13; // whole chunks + the 13 frames the front end looks ahead
             if self.zap_feats.is_empty() {
                 self.zap_feats.extend_from_slice(&feats[..win * BINS]);
             } else {
@@ -2655,17 +2954,15 @@ impl<'m> Stream<'m> {
             let nf = self.zap_feats.len() / BINS;
             let (enc, te) = z.encode(&self.zap_feats, nf, &m.lang_vec[self.lang], m.chunk, m.left);
             let out_step = (m.chunk / 2).max(1);
-            let take = out_step.min(te);
-            if take == 0 {
+            let Some((start, end)) = zap_chunk_slice(te, out_step) else {
                 return Vec::new();
-            }
-            let off = (te - take) * z.enc_dim;
-            let slice = &enc[off..te * z.enc_dim];
+            };
+            let slice = &enc[start * z.enc_dim..end * z.enc_dim];
             if self.keep_enc {
                 self.enc.extend_from_slice(slice);
             }
             let frame0 = (self.chunks * out_step) as u32;
-            return m.greedy(slice, take, self.lang, &mut self.dec, frame0);
+            return m.greedy(slice, end - start, self.lang, &mut self.dec, frame0);
         }
         let Some(emb) = &m.embed else {
             return Vec::new();
@@ -2712,12 +3009,57 @@ fn vad_thresholds(text: &BTreeMap<String, String>) -> R<(f32, f32)> {
     Ok((vad_on, vad_off))
 }
 
+/// Output frame range `(start, end)` for a Zapformer live chunk, omitting the 2 trailing frames that belong
+/// to the next, unfinished chunk.
+fn zap_chunk_slice(te: usize, out_step: usize) -> Option<(usize, usize)> {
+    let take = out_step.min(te);
+    if take == 0 {
+        return None;
+    }
+    let end = te.saturating_sub(2).max(take);
+    Some((end - take, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn phrases_need_a_beam() {
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, true)), [2, 2, 2, 4]);
+        assert_eq!([0, 1, 2, 4].map(|b| search_width(b, false)), [0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn beam_that_lost_most_text() {
+        let toks = |n: u32| (0..n).map(|id| Token { id, frame: id, logp: 0.0 }).collect::<Vec<_>>();
+        let lost = |beam, greedy| lost_text(&toks(beam), &toks(greedy));
+        assert!(lost(0, 1)); // nothing where greedy wrote a word
+        assert!(lost(1, 8)); // a lone quote mark for a sentence
+        assert!(!lost(4, 8));
+        assert!(!lost(8, 6)); // the beam's own text otherwise, also when shorter
+        assert!(!lost(0, 0));
+    }
+
+    #[test]
+    fn ethiopic_default_full_stop() {
+        let w = Tensors {
+            cfg: BTreeMap::new(),
+            text: map(&[("lang.0", "am"), ("lang.1", "ti"), ("lang.2", "en"), ("lang.3", "am"), ("lang.3.full_stop", ".")]),
+            t: BTreeMap::new(),
+            src: Source::Bytes(&[]),
+            pieces: Vec::new(),
+            pnc_slice: None,
+        };
+        let langs = file_langs(&w, 4).unwrap();
+        assert_eq!(langs[0].full_stop, '።');
+        assert_eq!(langs[1].full_stop, '።');
+        assert_eq!(langs[2].full_stop, '.');
+        assert_eq!(langs[3].full_stop, '.');
     }
 
     #[test]
@@ -2762,5 +3104,425 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn zap_chunk_slice_omits_two_unfinished_trailing_frames() {
+        assert_eq!(zap_chunk_slice(0, 8), None);
+        assert_eq!(zap_chunk_slice(1, 8), Some((0, 1)));
+        assert_eq!(zap_chunk_slice(2, 8), Some((0, 2)));
+        assert_eq!(zap_chunk_slice(10, 8), Some((0, 8)));
+        assert_eq!(zap_chunk_slice(18, 8), Some((8, 16)));
+    }
+
+    #[test]
+    fn start_context_pads_leading_slots_with_zero_embedding() {
+        assert_eq!(start_context(0), Vec::<u32>::new());
+        assert_eq!(start_context(1), vec![0]);
+        assert_eq!(start_context(2), vec![NO_TOKEN, 0]);
+        assert_eq!(start_context(3), vec![NO_TOKEN, NO_TOKEN, 0]);
+
+        let f32_emb = Emb::F32(vec![1.0, 2.0, 3.0, 4.0], 2);
+        let mut out = vec![9.0, 9.0, 9.0];
+        f32_emb.row_into(NO_TOKEN, &mut out);
+        assert_eq!(out, vec![0.0, 0.0, 9.0]);
+        assert_eq!(f32_emb.row(0), vec![1.0, 2.0]);
+
+        let i8_emb = Emb::I8 { q: vec![2, -4, 6, 8], s: vec![0.5, 1.0], d: 2 };
+        let mut out = vec![7.0, 7.0];
+        i8_emb.row_into(NO_TOKEN, &mut out);
+        assert_eq!(out, vec![0.0, 0.0]);
+        assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+    }
+
+    #[test]
+    fn tzf8_rejects_corrupt_and_trailing_bytes() {
+        let mk_tzf8_base = || {
+            let mut b = b"TZF8".to_vec();
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 cfg
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 text
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 tensors
+            b.extend_from_slice(&0u32.to_le_bytes()); // 0 pieces
+            b
+        };
+        // Truncated right after pieces (missing 4-byte pnc_len) -> Err (never silently drop PnC)
+        let b0 = mk_tzf8_base();
+        assert!(Tensors::parse(&b0).is_err());
+
+        // Zero-length PnC section -> Tensors::parse succeeds with pnc_slice = None
+        let mut b_zero = mk_tzf8_base();
+        b_zero.extend_from_slice(&0u32.to_le_bytes());
+        let tz = Tensors::parse(&b_zero).expect("TZF8 with pnc_len=0 parses");
+        assert!(tz.pnc_slice.is_none());
+
+        // Truncated length header (2 bytes instead of 4) -> Err
+        let mut b_short_len = mk_tzf8_base();
+        b_short_len.extend_from_slice(&[1, 2]);
+        assert!(Tensors::parse(&b_short_len).is_err());
+
+        // Truncated PnC payload -> Err
+        let mut b_trunc = mk_tzf8_base();
+        b_trunc.extend_from_slice(&100u32.to_le_bytes());
+        b_trunc.extend_from_slice(&[0u8; 20]);
+        assert!(Tensors::parse(&b_trunc).is_err());
+
+        // Extra garbage byte after PnC payload -> Err
+        let mut b_extra = mk_tzf8_base();
+        b_extra.extend_from_slice(&4u32.to_le_bytes());
+        b_extra.extend_from_slice(b"TPNC");
+        b_extra.push(0xFF);
+        assert!(Tensors::parse(&b_extra).is_err());
+
+        // Exact PnC slice -> Tensors::parse records exact (off, len), Model::from_bytes rejects invalid TPNC
+        let mut b_exact = mk_tzf8_base();
+        let expect_off = (b_exact.len() + 4) as u64;
+        b_exact.extend_from_slice(&8u32.to_le_bytes());
+        b_exact.extend_from_slice(b"TPNC1\0\0\0");
+        let te = Tensors::parse(&b_exact).expect("TZF8 with exact pnc_slice parses");
+        assert_eq!(te.pnc_slice, Some((expect_off, 8)));
+        assert!(Model::from_bytes(&b_exact).is_err());
+    }
+
+    #[test]
+    fn zero_first_dim_shape_is_err_not_panic() {
+        let mut bad = b"TZF1".to_vec();
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        bad.extend_from_slice(&12u32.to_le_bytes());
+        for (k, v) in [
+            ("left_context", 0i32),
+            ("chunk", 16),
+            ("context", 6),
+            ("n_stacks", 1),
+            ("pos_dim", 2),
+            ("encoder_dim.0", 4),
+            ("num_encoder_layers.0", 1),
+            ("downsampling_factor.0", 1),
+            ("num_heads.0", 1),
+            ("query_head_dim.0", 1),
+            ("pos_head_dim.0", 1),
+            ("cnn_module_kernel.0", 1),
+        ] {
+            push_str(&mut bad, k);
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut bad, "encoder.encoders.0.layers.0.self_attn_weights.in_proj.weight");
+        bad.push(4);
+        for d in [0u32, u32::MAX, u32::MAX, u32::MAX] {
+            bad.extend_from_slice(&d.to_le_bytes());
+        }
+        while bad.len() % 4 != 0 {
+            bad.push(0);
+        }
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    fn ref_lang_allowed_ids(k: usize, shared: usize, size: usize, first_all: bool, langs: &[LangInfo], pieces: &[String]) -> Vec<u32> {
+        use alloc::collections::BTreeSet;
+        let mine: BTreeSet<char> = langs[k].own.chars().collect();
+        let theirs: BTreeSet<char> = langs.iter().flat_map(|l| l.own.chars()).filter(|c| !mine.contains(c)).collect();
+        let first = if first_all || k == 0 { shared + size } else { shared };
+        let mut ids: Vec<u32> = (0..first as u32).collect();
+        if k != 0 {
+            ids.extend((shared + k * size) as u32..(shared + (k + 1) * size) as u32);
+        }
+        if !theirs.is_empty() {
+            ids.retain(|&i| !pieces.get(i as usize).is_some_and(|p| p.chars().any(|c| theirs.contains(&c))));
+        }
+        ids
+    }
+
+    fn assert_logits_match_by_id(out: &JoinerOut, k: usize, jw: &Result<Ints<'_>, Vec<f32>>, jb: &[f32], jdim: usize, x: &[f32], m: usize) {
+        let lo = out.lang(k);
+        assert_eq!(lo.ids.first(), Some(&0));
+        let ref_lin = build_joiner_subset(jw, jb, &lo.ids, jdim);
+        let got = lo.apply(x, m);
+        let expected = ref_lin.apply(x, m);
+        assert_eq!(got.len(), expected.len());
+        let mut got_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut exp_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let n = lo.ids.len();
+        for (j, &id) in lo.ids.iter().enumerate() {
+            got_map.insert(id, (0..m).map(|r| got[r * n + j].to_bits()).collect());
+            exp_map.insert(id, (0..m).map(|r| expected[r * n + j].to_bits()).collect());
+        }
+        assert_eq!(got_map, exp_map);
+    }
+
+    fn sample_i8(vocab: usize, jdim: usize) -> (Result<Ints<'static>, Vec<f32>>, Vec<f32>) {
+        let raw: Vec<u8> = (0..vocab * jdim).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let scale: Vec<f32> = (0..vocab).map(|r| 0.01 * (1 + (r % 5)) as f32).collect();
+        let jb: Vec<f32> = (0..vocab).map(|r| r as f32 * 0.001).collect();
+        (Ok(Ints { bits: 8, group: jdim, row: jdim, scale, raw: Cow::Owned(raw) }), jb)
+    }
+
+    fn sample_f32(vocab: usize, jdim: usize) -> (Result<Ints<'static>, Vec<f32>>, Vec<f32>) {
+        let w: Vec<f32> = (0..vocab * jdim).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        let jb: Vec<f32> = (0..vocab).map(|r| r as f32 * 0.1).collect();
+        (Err(w), jb)
+    }
+
+    #[test]
+    fn joiner_out_groups_shared_rows_once() {
+        let (n, shared, size, jdim) = (4usize, 32usize, 16usize, 16usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+
+        let langs_same = vec![LangInfo::new("a"), LangInfo::new("b"), LangInfo::new("c")];
+        let out_same = JoinerOut::build(3, vocab, jdim, shared, 0, true, &langs_same, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out_same.blocks.len(), 1);
+        assert!(out_same.blocks[0].sig.is_none());
+        assert_eq!(out_same.lang(0).parts.len(), 1);
+
+        let langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        let stored_rows: usize = out.blocks.iter().map(|b| b.ids.len()).sum();
+        assert_eq!(stored_rows, vocab);
+        assert_eq!(out.blocks.len(), n);
+        assert!(out.blocks.iter().all(|b| b.sig.is_none()));
+        assert_eq!(out.lang(0).parts.len(), 1);
+        assert_eq!(out.lang(1).parts.len(), 2);
+        assert!(out.ids_opt(n).is_none());
+    }
+
+    #[test]
+    fn joiner_out_short_rows_merge_bounds_padded_memory() {
+        let (n, shared, size, jdim) = (256usize, 1usize, 1usize, 256usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_i8(vocab, jdim);
+        let pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("t{i}")).collect();
+        let langs: Vec<LangInfo> = (0..n).map(|_| LangInfo::new("l")).collect();
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out.blocks.len(), 1);
+        assert!(out.blocks[0].sig.is_some());
+        assert!(out.padded_rows() <= 2 * vocab.next_multiple_of(16));
+        assert_eq!(out.padded_rows(), vocab.next_multiple_of(16));
+
+        let (n2, v2) = (20usize, 1 + 20);
+        let (jw2, jb2) = sample_i8(v2, 16);
+        let pieces2: Vec<String> = (0..v2).map(|i| alloc::format!("q{i}")).collect();
+        let langs2: Vec<LangInfo> = (0..n2).map(|_| LangInfo::new("l")).collect();
+        let out2 = JoinerOut::build(n2, v2, 16, 1, 1, true, &langs2, &pieces2, &jw2, &jb2).unwrap();
+        assert_eq!(out2.blocks.len(), 1);
+        assert!(out2.blocks[0].sig.is_some());
+        assert_eq!(out2.padded_rows(), v2.next_multiple_of(16));
+    }
+
+    #[test]
+    fn joiner_out_matches_legacy_ids_and_logits_i8() {
+        let jdim = 16usize;
+        let x: Vec<f32> = (0..3 * jdim).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+        for first_all in [true, false] {
+            let (n, shared, size) = (4usize, 40usize, 20usize);
+            let vocab = shared + n * size;
+            let (jw, jb) = sample_i8(vocab, jdim);
+            let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("t{i}")).collect();
+            let mut langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+            langs[0].own.push('ґ');
+            langs[0].own.push('★');
+            langs[1].own.push('ё');
+            langs[2].own.push('★');
+            langs[3].own.push('ї');
+            pieces[5].push('ґ');
+            pieces[6].push('ё');
+            pieces[7].push('★');
+            pieces[8].push('ї');
+            pieces[9].push_str("ґї");
+            pieces.truncate(vocab - 2);
+            let out = JoinerOut::build(n, vocab, jdim, shared, size, first_all, &langs, &pieces, &jw, &jb).unwrap();
+            for k in 0..n {
+                let mut got_ids = out.lang(k).ids;
+                got_ids.sort_unstable();
+                assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, first_all, &langs, &pieces));
+                assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+                assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+            }
+        }
+        let (n, shared, size) = (80usize, 96usize, 1usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_i8(vocab, jdim);
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("m{i}")).collect();
+        let mut langs = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut l = LangInfo::new("l");
+            let ch = char::from_u32(0xE000 + k as u32).unwrap();
+            l.own.push(ch);
+            pieces[1 + k].push(ch);
+            langs.push(l);
+        }
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        assert_eq!(out.blocks.len(), 1);
+        assert!(out.blocks[0].sig.is_some());
+        for k in [0usize, 1, 39, 79] {
+            let mut got_ids = out.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, true, &langs, &pieces));
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+        }
+    }
+
+    #[test]
+    fn joiner_out_matches_legacy_ids_and_logits_f32() {
+        let jdim = 16usize;
+        let x: Vec<f32> = (0..3 * jdim).map(|i| (i as f32) * 0.05).collect();
+        let (n, shared, size) = (3usize, 0usize, 24usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("f{i}")).collect();
+        let mut langs = (0..n).map(|_| LangInfo::new("l")).collect::<Vec<_>>();
+        langs[0].own.push('ґ');
+        langs[1].own.push('ё');
+        pieces[2].push('ё');
+        pieces[3].push('ґ');
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+        for k in 0..n {
+            let mut got_ids = out.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared, size, true, &langs, &pieces));
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 1);
+            assert_logits_match_by_id(&out, k, &jw, &jb, jdim, &x, 3);
+        }
+        let (n2, shared2, size2) = (70usize, 8usize, 1usize);
+        let vocab2 = shared2 + n2 * size2;
+        let (jw2, jb2) = sample_f32(vocab2, jdim);
+        let pieces2: Vec<String> = (0..vocab2).map(|i| alloc::format!("g{i}")).collect();
+        let langs2: Vec<LangInfo> = (0..n2).map(|_| LangInfo::new("l")).collect();
+        let out2 = JoinerOut::build(n2, vocab2, jdim, shared2, size2, false, &langs2, &pieces2, &jw2, &jb2).unwrap();
+        assert_eq!(out2.blocks.len(), 1);
+        assert!(out2.blocks[0].sig.is_some());
+        for k in [0usize, 1, 35, 69] {
+            let mut got_ids = out2.lang(k).ids;
+            got_ids.sort_unstable();
+            assert_eq!(got_ids, ref_lang_allowed_ids(k, shared2, size2, false, &langs2, &pieces2));
+            assert_logits_match_by_id(&out2, k, &jw2, &jb2, jdim, &x, 1);
+            assert_logits_match_by_id(&out2, k, &jw2, &jb2, jdim, &x, 3);
+        }
+    }
+
+    #[test]
+    fn joiner_out_rejects_filtered_blank_and_bad_dims() {
+        let jdim = 16usize;
+        let vocab = 8usize;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let mut langs = vec![LangInfo::new("a"), LangInfo::new("b")];
+        langs[1].own.push('ё');
+        let mut pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+        pieces[0].push('ё');
+        assert!(JoinerOut::build(2, vocab, jdim, 4, 2, true, &langs, &pieces, &jw, &jb).is_err());
+        let plain_pieces: Vec<String> = (0..vocab).map(|i| alloc::format!("p{i}")).collect();
+        let plain_langs = vec![LangInfo::new("a"), LangInfo::new("b")];
+        assert!(JoinerOut::build(2, vocab, jdim, 0, 4, false, &plain_langs, &plain_pieces, &jw, &jb).is_err());
+        assert!(JoinerOut::build(1, vocab, jdim, 0, 4, false, &plain_langs[..1], &plain_pieces, &jw, &jb).is_ok());
+        assert!(JoinerOut::build(0, vocab, jdim, 4, 0, true, &[], &plain_pieces, &jw, &jb).is_err());
+        assert!(JoinerOut::build(2, vocab, jdim, 4, 3, true, &plain_langs, &plain_pieces, &jw, &jb).is_err());
+        let too_many: Vec<LangInfo> = (0..257).map(|_| LangInfo::new("l")).collect();
+        assert!(JoinerOut::build(257, 300, jdim, 1, 1, true, &too_many, &[], &jw, &jb).is_err());
+    }
+
+    #[test]
+    fn spelling_prefers_own_block_in_multilingual_vocab() {
+        // Multilingual en (0) + it (1) with shared=[0..=1], en=[2..=8], it=[9..=15] (12 is <eou>).
+        let pieces: Vec<String> = [
+            "<blk>", "▁",
+            // en block (2..=8)
+            "▁m", "▁ma", "m", "a", "r", "k", "w",
+            // it block (9..=15)
+            "ar", "▁m", "m", "<eou>", "a", "r", "▁z",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (n, shared, size, jdim) = (2usize, 2usize, 7usize, 16usize);
+        let vocab = shared + n * size;
+        let (jw, jb) = sample_f32(vocab, jdim);
+        let langs = vec![LangInfo::new("en"), LangInfo::new("it")];
+        let out = JoinerOut::build(n, vocab, jdim, shared, size, true, &langs, &pieces, &jw, &jb).unwrap();
+
+        let en_vocabs = spelling_vocabs(out.ids_opt(0).unwrap(), shared as u32, size as u32, 0);
+        assert_eq!(en_vocabs.len(), 1);
+
+        let it_vocabs = spelling_vocabs(out.ids_opt(1).unwrap(), shared as u32, size as u32, 1);
+        assert_eq!(it_vocabs.len(), 2);
+        assert!(it_vocabs[0].iter().all(|&id| id < 2 || id >= 9), "own block must exclude en block: {:?}", it_vocabs[0]);
+
+        // For Italian, "mar" must bias Italian block tokens [10 ("▁m"), 9 ("ar")], NOT English [3 ("▁ma"), 6 ("r")].
+        let cg = crate::context::ContextGraph::from_phrases(&pieces, &it_vocabs, &["mar", "wk"], 1.0, "it").unwrap();
+        let (s1, d1) = cg.step(0, 10);
+        let (s2, d2) = cg.step(s1, 9);
+        assert_eq!(d1 + d2 + cg.finalize(s2), 2.0, "Italian block tokens should match");
+        assert_eq!(cg.step(0, 3).1, 0.0, "English block token must not match Italian word");
+
+        // Loanword "wk" (letters missing from Italian block) falls back to English block [1 ("▁"), 8 ("w"), 7 ("k")].
+        let (s, sum) = [1u32, 8, 7].iter().fold((0, 0.0), |(s, sum), &id| {
+            let (n, d) = cg.step(s, id);
+            (n, sum + d)
+        });
+        assert_eq!(sum + cg.finalize(s), 3.0, "English loanword should fall back to all allowed tokens");
+    }
+
+    #[test]
+    fn beam_one_runs_context_biasing() {
+        let (vocab, d) = (4usize, 4usize);
+        let eye = |scale: f32| -> Vec<f32> {
+            let mut w = vec![0.0; vocab * d];
+            for i in 0..vocab {
+                w[i * d + i] = scale;
+            }
+            w
+        };
+        let pieces: Vec<String> = ["<blk>", "▁a", "▁b", "c"].into_iter().map(String::from).collect();
+        let langs = vec![LangInfo::new("en")];
+        let jw = Err(eye(4.0));
+        let jb = vec![0.0; vocab];
+        let out = JoinerOut::build(1, vocab, d, vocab, 0, true, &langs, &pieces, &jw, &jb).unwrap();
+        let mut dec_emb = vec![0.0; vocab * d];
+        // After emitting 1 or 2, suppress 1/2 so greedy moves on; after 3, suppress 3.
+        dec_emb[1 * d + 1] = 1.0;
+        dec_emb[1 * d + 2] = 1.0;
+        dec_emb[2 * d + 1] = 1.0;
+        dec_emb[2 * d + 2] = 1.0;
+        dec_emb[3 * d + 3] = 1.0;
+        let m = Model {
+            head: None,
+            pnc: None,
+            embed: None,
+            stacks: Vec::new(),
+            out_down: Vec::new(),
+            zap: None,
+            lang_vec: Vec::new(),
+            lang_dec: Vec::new(),
+            dec_emb: Emb::F32(dec_emb, d),
+            dec_conv: eye(1.0),
+            dec_conv2: None,
+            dec_dim: d,
+            context: 1,
+            joiner: Joiner {
+                enc: Linear { w: Weight::F32(Packed::from_rows(&eye(1.0), d, d)), b: None },
+                dec: Linear { w: Weight::F32(Packed::from_rows(&eye(-2.0), d, d)), b: None },
+                out,
+            },
+            lstm: None,
+            dur: None,
+            pos_dim: 0,
+            left: 0,
+            chunk: 0,
+            pieces,
+            blocks: (vocab as u32, 0),
+            langs,
+            vad_on: 0.5,
+            vad_off: 0.35,
+        };
+        // Frame 0 prefers token 1 over token 2; frame 1 prefers token 3.
+        let enc = [0.0f32, 0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.8];
+        let ids = |toks: Vec<Token>| toks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(m.search(&enc, 2, 0, 1, true, None)), vec![1, 3]);
+        let cg = crate::context::ContextGraph::from_token_seqs(&[vec![2, 3]], vocab, 1.5);
+        assert_eq!(ids(m.search(&enc, 2, 0, 1, true, Some(&cg))), vec![2, 3]);
     }
 }

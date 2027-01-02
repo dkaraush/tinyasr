@@ -327,11 +327,11 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        if heads == 0 || d < 4 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs == 0 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        if ffn.iter().any(|&f| f == 0 || f > 65536) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -467,6 +467,7 @@ impl Model {
     /// number of threads. Call it before the model is shared.
     #[cfg(feature = "std")]
     pub fn set_threads(&mut self, threads: usize) {
+        let threads = threads.min(crate::par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
     }
 
@@ -475,6 +476,7 @@ impl Model {
     /// once.
     #[cfg(feature = "std")]
     pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        let threads = threads.min(crate::par::MAX_THREADS);
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 
@@ -527,6 +529,12 @@ impl Model {
         } else {
             Vec::new()
         }
+    }
+
+    /// Number of mel bins this model computes.
+    #[cfg(feature = "c-api")]
+    pub(crate) fn n_mels(&self) -> usize {
+        self.n_mels
     }
 
     /// Log-mel of the first 30 s of 16 kHz audio, zero-padded, channel-major (n_mels x 3000):
@@ -630,6 +638,9 @@ impl Model {
                         }
                         *v = audio[i.clamp(0, last) as usize];
                     }
+                }
+                for v in &mut win {
+                    *v = if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 };
                 }
                 self.fft.power(&win, prow);
             }
@@ -930,11 +941,15 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     }
     let g = gcd(from as u64, to as u64);
     let (up, down) = ((to as u64 / g) as usize, (from as u64 / g) as usize);
+    let out_len = (input.len() as u64 * up as u64 / down as u64) as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
     let cutoff = (to as f64 / from as f64).min(1.0); // relative to the input Nyquist
     let half = (16.0 / cutoff).ceil() as usize; // taps per side, in input samples
     let taps = 2 * half;
     // table[phase][j]: weight of input sample (c - half + 1 + j) for output position c + phase/up
-    let phases = up.min(4096);
+    let phases = resample_phases(up, taps);
     let mut table = vec![0f32; phases * taps];
     for (ph, row) in table.chunks_exact_mut(taps).enumerate() {
         let frac = ph as f64 / phases as f64;
@@ -952,7 +967,6 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             *r = (w / norm) as f32;
         }
     }
-    let out_len = (input.len() as u64 * up as u64 / down as u64) as usize;
     let mut out = Vec::with_capacity(out_len);
     for o in 0..out_len {
         let pos = o as u64 * down as u64; // in units of 1/up input samples
@@ -974,9 +988,16 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             }
             if norm.abs() > 1e-9 { acc / norm } else { 0.0 }
         };
-        out.push(acc);
+        out.push(if acc.is_finite() { acc.clamp(-1e6, 1e6) } else { 0.0 });
     }
     out
+}
+
+/// Cap the sinc lookup table to 65,536 floats (256 KiB): every standard rate -> 16 kHz stays unchanged
+/// (largest is 11,025 -> 16,000 at 80 KiB), while coprime high-rate ratios stay bounded.
+fn resample_phases(up: usize, taps: usize) -> usize {
+    const MAX_TABLE: usize = 65_536;
+    up.min(4096).min((MAX_TABLE / taps.max(1)).max(1))
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -1025,12 +1046,20 @@ fn renamed(code: &str) -> &str {
     }
 }
 
+/// Case-insensitive language code equality treating `_` and `-` as equivalent (matches `one_lang` and `INTEGRATION.md`).
+fn same_code(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes().zip(b.bytes()).all(|(a, b)| {
+            a.eq_ignore_ascii_case(&b) || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_'))
+        })
+}
+
 /// `allowed` names model language `lang`: the same code, its base ("ku" allows "ku-Sorani"), or a variant of it
-/// ("uz-Cyrl" allows "uz"); case-insensitively.
+/// ("uz-Cyrl" allows "uz"); case-insensitively, with `_` equal to `-`.
 fn allows(allowed: &str, lang: &str) -> bool {
-    allowed.eq_ignore_ascii_case(lang)
-        || base(allowed).eq_ignore_ascii_case(lang)
-        || (base(allowed).len() == allowed.len() && allowed.eq_ignore_ascii_case(base(lang)))
+    same_code(allowed, lang)
+        || same_code(base(allowed), lang)
+        || (base(allowed).len() == allowed.len() && same_code(allowed, base(lang)))
 }
 
 fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allowed: &[&str]) -> Vec<f32> {
@@ -1109,6 +1138,21 @@ mod restrict_tests {
         assert!(p[0] > 0.0 && p[1] == 0.0 && p[2] > 0.0);
     }
 
+    #[test]
+    fn allows_treats_underscore_and_hyphen_equally() {
+        assert!(allows("ku_Sorani", "ku-Sorani"));
+        assert!(allows("ku-Sorani", "ku_Sorani"));
+        assert!(allows("EN_us", "en-US"));
+        assert!(allows("sr_latn", "sr-Latn"));
+
+        let l = langs(&["ku-Sorani", "ku-Kurmanji", "other"]);
+        let s = resolve_sisters(&l, &vec![Vec::new(); 3]);
+        assert_eq!(
+            pick(&l, &s, &[0.8, 0.1, 0.1], &["ku_Sorani"]).map(|(c, _)| c),
+            Some("ku_Sorani".into())
+        );
+    }
+
     /// One language out, always a listed one, by a code the recognizer takes.
     #[test]
     fn pick_is_one_of_the_candidates() {
@@ -1165,6 +1209,80 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+
+    #[test]
+    fn rejects_corrupt_headers() {
+        let push_f32_mat = |buf: &mut Vec<u8>, rows: usize, cols: usize| {
+            buf.push(0);
+            buf.extend_from_slice(&(rows as u32).to_le_bytes());
+            buf.extend_from_slice(&(cols as u32).to_le_bytes());
+            buf.resize(buf.len() + rows * cols * 4, 0);
+        };
+        let build = |n_mels: usize, d: usize, heads: usize, ffn: &[usize], n_langs: usize| -> Vec<u8> {
+            let mut b = b"TLID".to_vec();
+            for v in [1u32, n_mels as u32, d as u32, heads as u32, ffn.len() as u32, n_langs as u32] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            for &f in ffn {
+                b.extend_from_slice(&(f as u32).to_le_bytes());
+            }
+            for _ in 0..n_langs {
+                b.push(2);
+                b.extend_from_slice(b"en");
+            }
+            b.resize(b.len() + n_mels * N_BINS * 4, 0);
+            push_f32_mat(&mut b, d, n_mels * 3);
+            push_f32_mat(&mut b, d, 1);
+            push_f32_mat(&mut b, d, d * 3);
+            push_f32_mat(&mut b, d, 1);
+            for &f in ffn {
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, d);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, d);
+                push_f32_mat(&mut b, d, d);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, d);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, d, 1);
+                push_f32_mat(&mut b, f, d);
+                push_f32_mat(&mut b, f, 1);
+                push_f32_mat(&mut b, d, f);
+                push_f32_mat(&mut b, d, 1);
+            }
+            push_f32_mat(&mut b, d, 1);
+            push_f32_mat(&mut b, d, 1);
+            push_f32_mat(&mut b, 1, d);
+            push_f32_mat(&mut b, 1, 1);
+            push_f32_mat(&mut b, d, 1);
+            push_f32_mat(&mut b, d, 1);
+            push_f32_mat(&mut b, n_langs, d);
+            push_f32_mat(&mut b, n_langs, 1);
+            b
+        };
+        assert!(Model::from_bytes(&build(1, 0, 1, &[], 1)).is_err());
+        assert!(Model::from_bytes(&build(1, 2, 1, &[], 1)).is_err());
+        assert!(Model::from_bytes(&build(1, 4, 1, &[], 0)).is_err());
+        assert!(Model::from_bytes(&build(1, 4, 1, &[0], 1)).is_err());
+        let m = Model::from_bytes(&build(1, 4, 1, &[4], 1)).expect("valid minimal tinylid");
+        let probs = m.predict(&[0.0; 320], Mode::Fast);
+        assert_eq!(probs.len(), 1);
+        assert!(probs[0].is_finite() && (probs[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resample_bounds_table_and_skips_zero_output() {
+        assert_eq!(resample_phases(160, 90), 160);
+        assert_eq!(resample_phases(640, 32), 640);
+        assert_eq!(resample_phases(16_000, 1536), 42);
+        assert_eq!(resample_phases(1_000, 24_576), 2);
+        assert!(resample(&[0.5; 10], 767_999, 16_000).is_empty());
+        let y = resample(&[0.5; 64], 767_999, 16_000);
+        assert_eq!(y.len(), 1);
+        assert!((y[0] - 0.5).abs() < 1e-5, "{y:?}");
     }
 }
 

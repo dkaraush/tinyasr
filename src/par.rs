@@ -13,6 +13,10 @@ pub use imp::*;
 /// spinning workers costs ~1-2 us, waking sleeping ones 5-20.
 pub const MIN_WORK: usize = 1 << 19;
 
+/// Upper bound on thread count accepted by `set_threads` / `set_parallel_for`.
+#[cfg(feature = "std")]
+pub(crate) const MAX_THREADS: usize = 256;
+
 /// Rows per task for `rows` rows: `max` on one thread; with more, about 4 tasks per thread (whole multiples of 8 rows,
 /// at least 16) so they balance. How rows are grouped never changes a result.
 pub fn block_rows(rows: usize, max: usize) -> usize {
@@ -20,7 +24,7 @@ pub fn block_rows(rows: usize, max: usize) -> usize {
     if t < 2 {
         return max;
     }
-    rows.div_ceil(4 * t).div_ceil(8).saturating_mul(8).clamp(16, max)
+    rows.div_ceil(4usize.saturating_mul(t).max(1)).div_ceil(8).saturating_mul(8).clamp(16, max)
 }
 
 #[cfg(feature = "std")]

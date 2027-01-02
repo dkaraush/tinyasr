@@ -29,14 +29,16 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* Version of the library (its API and the model files it reads): 10. Version 10: one language per recognition (no
- * list, no start_lang, no "language" event; err on tinyasr_session_new / tinyasr_file_new). Version 8: optional
- * paragraph / line-break formatting via tinyasr_set_para (TPAR4 int4 model files). Reads Silero VAD v5 or v6 and TZF7 model files (which may set
- * per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules: timed units
- * per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block to the
- * first language alone, for a model without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder
- * vector, so a dialect code shapes the output), TZF3 files, which name their languages, and the TZF1 / TZF2 files of
- * version 2. Language codes are matched case-insensitively. */
+/* Version of the library (its API and the model files it reads): 11. Version 11: TZF8 model files with an optional
+ * embedded `.tpnc` punctuation & capitalization model (applied automatically before tinypar). Version 10: one
+ * language per recognition (no list, no start_lang, no "language" event; err on tinyasr_session_new /
+ * tinyasr_file_new). Version 8: optional paragraph / line-break formatting via tinyasr_set_para (TPAR4 int4 model
+ * files). Reads Silero VAD v5 or v6 and TZF8/TZF7 model files (TZF7 may set per-model VAD thresholds "vad_on" /
+ * "vad_off"), TZF6 files (whose languages carry their writing rules: timed units per character for Chinese, its own
+ * sentence ends 。？！), TZF5 files (which may give the first token block to the first language alone, for a model
+ * without English such as fr-de), TZF4 files (TZF3 plus a per-language decoder vector, so a dialect code shapes the
+ * output), TZF3 files, which name their languages, and the TZF1 / TZF2 files of version 2. Language codes are matched
+ * case-insensitively. */
 uint32_t tinyasr_version(void);
 
 /* Model files from memory (copied): the recognizer (.tzf, int4, uncompressed; with its end-of-turn head, else a
@@ -47,10 +49,13 @@ tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *
  * raw file buffer is never held in RAM alongside the packed model. */
 tinyasr_models *tinyasr_load_file(const char *asr_path, const char *vad_path, char *err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
- * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
- * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
+ * file is open (returns 0 if any session/file is still alive); NULL disables paragraphing. When loaded, both live
+ * sessions and file transcriptions insert "\n" or "\n\n" words (with join=true) at line and paragraph boundaries.
+ * Returns 1 on success, 0 on failure (reason in err). */
 int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
 int tinyasr_set_para_file(tinyasr_models *m, const char *para_path, char *err, size_t err_len);
+/* Release the caller's handle to m. Prefer freeing sessions and files first; any still-live session/file keeps the
+ * underlying weights alive until it is freed, but tinyasr_lang() pointers remain valid only until tinyasr_free(m). */
 void tinyasr_free(tinyasr_models *m);
 uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
 /* The model's languages: codes its file names ("en", "uz-Cyrl", ...), in its order; the library knows none of its
@@ -131,7 +136,7 @@ void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_f
  * "ku-Kurmanji" or "ku-Sorani", not "ku"). NULL, "", a list, or a language the model lacks: returns NULL with the
  * reason in err (may be NULL). To choose among several, see tinylid_detect; to change the language, start a new session.
  * clock: monotonic seconds, or NULL. beam: beam width of the full-context passes (0: the default, 4; 1: greedy,
- * fastest; streaming text is always greedy). push / finish return a JSON array of events:
+ * fastest; with context set, a beam of 2 runs too, as greedy can't use it; streaming text is always greedy). push / finish return a JSON array of events:
  *   {"type":"commit","words":[{"text":"Hello,","start":0.52,"end":0.9}, ...]}   final words, appended
  *   {"type":"replace","words":[...]}   at finish when tinypar is set: replaces all committed words of the session with full-context paragraphs
  *   {"type":"partial","open":[...],"tail":[...]}   words not final yet (replace the previous partial); in a pause the
@@ -147,7 +152,7 @@ const char *tinyasr_session_finish(tinyasr_session *s);
 const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code for the session's language (valid while the models are loaded) */
 /* Context biasing from raw text (any may be NULL/empty): chat/contact title (highest priority), chat description/bio,
  * media caption. Common 1-piece words are filtered out automatically using the model's BPE vocabulary.
- * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
+ * score <= 0 uses the default (1.3). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
 void tinyasr_session_free(tinyasr_session *s);

@@ -91,6 +91,9 @@ impl Fbank {
                 *v = x[s as usize - off];
             }
         }
+        for v in &mut w {
+            *v = if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 };
+        }
         let mean = w.iter().sum::<f32>() / LEN as f32;
         w.iter_mut().for_each(|v| *v -= mean);
         for j in (1..LEN).rev() {
@@ -178,6 +181,23 @@ impl Fbank {
                 }
             }
             len <<= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_samples_produce_finite_fbank() {
+        let fb = Fbank::new();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30] {
+            let mut x = [0.0f32; 400];
+            x[10] = bad;
+            let mut out = [0.0f32; BINS];
+            fb.frame(&x, 0, 0, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()), "non-finite fbank on {bad}: {out:?}");
         }
     }
 }
