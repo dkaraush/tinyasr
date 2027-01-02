@@ -10,7 +10,7 @@
 
 **Full Benchmark**: https://dkaraush.github.io/tinyasr/benchmark.html
 
-<img src="benchmark.svg" width="1160">
+<img src="benchmark.svg" width="1150">
 
 > Benchmark across all 75 languages, visit [full benchmark](https://dkaraush.github.io/tinyasr/benchmark.html) to see this chart in languages you are most interested in.
 
