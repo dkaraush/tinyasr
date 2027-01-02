@@ -41,6 +41,10 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
+fn split_phrases(s: &str) -> Vec<&str> {
+    s.lines().map(str::trim).filter(|p| !p.is_empty()).collect()
+}
+
 /// The reason of a failure, NUL-terminated, cut to fit (at a character's start).
 /// # Safety: err is null or has err_len bytes.
 unsafe fn put_err(e: &str, err: *mut c_char, err_len: usize) {
@@ -486,6 +490,18 @@ pub unsafe extern "C" fn tinyasr_session_set_context(
     s.s.set_context(&sources, score);
 }
 
+/// Set explicit hotword phrases (newline-separated) for a live session.
+/// `score <= 0` uses the default (`1.3`). NULL/empty clears biasing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_session_set_phrases(s: *mut CSession, phrases: *const c_char, score: f32) {
+    // SAFETY: s is null or came from tinyasr_session_new; phrases is null or NUL-terminated UTF-8.
+    let Some(s) = (unsafe { s.as_mut() }) else {
+        return;
+    };
+    let list = split_phrases(unsafe { text(phrases) });
+    s.s.set_context_phrases(&list, score);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     if !s.is_null() {
@@ -532,6 +548,18 @@ pub unsafe extern "C" fn tinyasr_file_set_context(
     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
     f.f.set_context(&sources, score);
+}
+
+/// Set explicit hotword phrases (newline-separated) for a file transcription.
+/// `score <= 0` uses the default (`1.3`). NULL/empty clears biasing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_set_phrases(f: *mut CFile, phrases: *const c_char, score: f32) {
+    // SAFETY: f is null or came from tinyasr_file_new; phrases is null or NUL-terminated UTF-8.
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    let list = split_phrases(unsafe { text(phrases) });
+    f.f.set_context_phrases(&list, score);
 }
 
 /// Append `n` samples (16 kHz mono float) to the file transcription.
@@ -622,5 +650,16 @@ mod tests {
             got,
             r#"[{"type":"commit","words":[{"text":"hi\u0009\"\\\n","start":0.00,"end":1.24,"join":true}]},{"type":"eou","at":12.34,"p":0.988}]"#
         );
+    }
+
+    #[test]
+    fn split_phrases_trims_and_skips_blanks() {
+        assert_eq!(split_phrases("  foo bar \n\n\tbaz\r\n  "), vec!["foo bar", "baz"]);
+        assert!(split_phrases(" \n\t ").is_empty());
+        // Null handles are safe no-ops.
+        unsafe {
+            tinyasr_session_set_phrases(core::ptr::null_mut(), core::ptr::null(), 0.0);
+            tinyasr_file_set_phrases(core::ptr::null_mut(), core::ptr::null(), 0.0);
+        }
     }
 }

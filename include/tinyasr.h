@@ -152,6 +152,8 @@ const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code 
  * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
 void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
                                  const char *caption, float score);
+/* Context biasing from explicit newline-separated hotword phrases. score <= 0 uses the default (1.3); NULL/empty clears. */
+void tinyasr_session_set_phrases(tinyasr_session *s, const char *phrases, float score);
 void tinyasr_session_free(tinyasr_session *s);
 
 /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
@@ -162,6 +164,7 @@ void tinyasr_session_free(tinyasr_session *s);
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
 void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
                               const char *caption, float score);
+void tinyasr_file_set_phrases(tinyasr_file *f, const char *phrases, float score);
 void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);
 void tinyasr_file_finish(tinyasr_file *f);
 const char *tinyasr_file_lang(const tinyasr_file *f);
