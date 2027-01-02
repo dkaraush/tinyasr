@@ -194,6 +194,18 @@ pub extern "C" fn tinyasr_version() -> u32 {
     crate::version()
 }
 
+/// `tinyasr::set_matrix_unit`: on if `on` != 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_set_matrix_unit(on: i32) -> i32 {
+    crate::set_matrix_unit(on != 0)
+}
+
+/// `tinyasr::matrix_unit`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_matrix_unit() -> i32 {
+    crate::matrix_unit()
+}
+
 /// Load the models from memory (copied; the caller may free them after). On failure
 /// returns null and writes the reason (NUL-terminated, truncated) to `err` if not null.
 #[unsafe(no_mangle)]

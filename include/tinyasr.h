@@ -128,6 +128,14 @@ typedef void (*tinyasr_parallel_for)(void *user, size_t n, tinyasr_task task, vo
 void tinyasr_set_threads(tinyasr_models *m, uint32_t threads);
 void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
 
+/* Apple CPUs with SME2 (M4 / A18 class and later): the integer matrix products can run on the CPU's matrix unit, with
+ * the same results to the bit, on the calling thread (at most one thread in the process at a time; other products stay
+ * on the usual kernels and threads). Off until turned on; process-wide, at any time. Both return the state: 0 no usable
+ * unit (the CPU, the system, or the target), 1 there but off, 2 on. While a product runs on the unit the calling
+ * thread's signals are blocked (a handler run in streaming mode would fault). */
+int tinyasr_set_matrix_unit(int on);
+int tinyasr_matrix_unit(void);
+
 /* Live audio. lang: the one language to recognize in: a code of tinyasr_lang (any case), or a plain language the model
  * has variants of ("uz": its first, "uz-Latn"; so pass the exact code when the script or variant matters, and
  * "ku-Kurmanji" or "ku-Sorani", not "ku"). NULL, "", a list, or a language the model lacks: returns NULL with the

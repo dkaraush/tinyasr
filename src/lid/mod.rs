@@ -654,14 +654,14 @@ impl Model {
         let d = self.d;
         // conv1 (k=3, pad 1) + GELU, as a matmul over [mel channel][tap] columns
         let col = im2col(mel, frames, self.n_mels, frames, 1);
-        let mut h = self.conv1.apply(&col, frames);
+        let mut h = self.conv1.apply_widened(&col, frames);
         give(col);
         gelu_inplace(&mut h);
         // conv2 (k=3, stride 2, pad 1) + GELU + positions
         let t = frames / 2;
         let col = im2col(&h, frames, d, t, 2);
         give(h);
-        let mut x = self.conv2.apply(&col, t);
+        let mut x = self.conv2.apply_widened(&col, t);
         give(col);
         gelu_inplace(&mut x);
         for (v, p) in x.iter_mut().zip(&self.pos) {
@@ -698,7 +698,7 @@ impl Model {
         let dh = d / heads;
         let mut h = x.to_vec();
         layer_norm(&mut h, d, &l.ln1.0, &l.ln1.1);
-        let qkv = l.qkv.apply(&h, t);
+        let qkv = l.qkv.apply_widened(&h, t);
         give(h);
 
         // the heads: independent, each on one thread
@@ -727,17 +727,17 @@ impl Model {
             give(out);
         }
         let mut x: Vec<f32> = x[..rows * d].to_vec();
-        let o = l.o.apply(&ctx, rows);
+        let o = l.o.apply_widened(&ctx, rows);
         give(ctx);
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
         give(o);
 
         let mut h = x.clone();
         layer_norm(&mut h, d, &l.ln2.0, &l.ln2.1);
-        let mut f = l.fc1.apply(&h, rows);
+        let mut f = l.fc1.apply_widened(&h, rows);
         give(h);
         gelu_inplace(&mut f);
-        let o = l.fc2.apply(&f, rows);
+        let o = l.fc2.apply_widened(&f, rows);
         give(f);
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
         give(o);

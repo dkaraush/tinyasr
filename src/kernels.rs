@@ -1,11 +1,15 @@
 //! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64; elsewhere it is written so LLVM
-//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). Integer weights (`Quant`): see below.
+//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64); with the `accelerate` feature on Apple targets, `Packed`
+//! products go to Accelerate instead (`accelerate.rs`). Integer weights (`Quant`): see below.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
+
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+mod sme;
 
 // Micro-kernel tile: MR rows x NR columns of accumulators. aarch64 has 32 vector registers
 // (4x16 = 16 accumulators); wasm SIMD / x86-64 SSE have 16 (2x16 = 8).
@@ -23,17 +27,37 @@ const MB: usize = 64; // rows per cache block
 #[cfg(target_arch = "x86_64")]
 const SMALL: usize = 16;
 
+/// `Packed` products on Accelerate.
+const ACCELERATE: bool = cfg!(all(feature = "accelerate", target_vendor = "apple"));
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+mod accelerate;
+
+/// `set_matrix_unit` (`set`) and `matrix_unit`: the state after.
+pub fn matrix_unit(set: Option<bool>) -> i32 {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    return sme::state(set);
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    {
+        let _ = set;
+        0
+    }
+}
+
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
-/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
+/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions). With Accelerate: the
+/// n x k rows.
 pub struct Packed {
     pub n: usize,
     pub k: usize,
-    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
+    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded (Accelerate: n x k)
 }
 
 impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
+        if ACCELERATE {
+            return Packed { n, k, data: b[..n * k].to_vec() };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
             let (panel, l) = (j / NR, j % NR);
@@ -46,6 +70,11 @@ impl Packed {
 
     /// From a (n x k) row slice at column offset `col0` inside rows of stride `stride`.
     pub fn from_strided_rows(b: &[f32], n: usize, k: usize, stride: usize, col0: usize) -> Packed {
+        if ACCELERATE {
+            let mut data = Vec::with_capacity(n * k);
+            (0..n).for_each(|j| data.extend_from_slice(&b[j * stride + col0..j * stride + col0 + k]));
+            return Packed { n, k, data };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
             let (panel, l) = (j / NR, j % NR);
@@ -64,6 +93,11 @@ impl Packed {
 
     /// From a (k x n) column slice at offset `col0` inside rows of stride `stride`.
     pub fn from_strided_cols(b: &[f32], k: usize, n: usize, stride: usize, col0: usize) -> Packed {
+        if ACCELERATE {
+            let mut data = Vec::with_capacity(n * k);
+            (0..n).for_each(|j| data.extend((0..k).map(|p| b[p * stride + col0 + j])));
+            return Packed { n, k, data };
+        }
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         let np = n / NR;
         for p in 0..k {
@@ -101,8 +135,14 @@ pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mu
     gemm_rows(&a[..m * b.k], b, bias, out);
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     blocked(a, b, bias, out);
+}
+
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    accelerate::gemm_rows(a, &b.data, b.n, b.k, bias, out);
 }
 
 /// Weights as panels of NR output columns, k-major inside a panel (see `Packed`).
@@ -1454,6 +1494,10 @@ pub fn tanh(x: f32) -> f32 {
 // 16-byte vectors of 4 outputs x those 4 k ([o0: k..k+4 | o1 | o2 | o3], then o4..o7) - the operand of `sdot` by
 // element, which multiplies them by 4 k of one activation row (a lane) into the 4 outputs' sums. int4: one vector per
 // 4 outputs and 8 k, low nibbles the 4 k at k, high nibbles those at k + 4. Activations: plain int8 rows (`pack_rows`).
+//
+// Plain NEON (no dotprod) takes the same driver for int4 weights (`Lay::Col4`): 8 outputs side by side per k, `mla` by
+// element of one activation into them with int16 accumulators (8 products an instruction, no `sadalp` per step). int8
+// weights on plain NEON stay in the pair layout: only two of their products fit an int16.
 
 /// How `Quant` multiplies, picked once from the CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1644,6 +1688,9 @@ enum Lay {
     Pair,
     /// Panels of 8 outputs, 4 outputs x 4 k per vector (`sdot` by element).
     Dot4,
+    /// int4 on plain NEON: panels of 8 outputs, 8 outputs x 4 k per vector (`mla` by element). Per 4 k: 8 bytes with
+    /// the k at +0 (low nibbles) and +1 (high), output by output, then 8 bytes with +2 and +3.
+    Col4,
 }
 
 impl Lay {
@@ -1661,6 +1708,7 @@ fn place(lay: Lay, int4: bool, o: usize, kk: usize) -> (usize, bool) {
         (Lay::Pair, true) => ((o / 2) * 16 + (o % 2) * 8 + (kk / 16) * 64 + kk % 8, (kk / 8) % 2 == 1),
         (Lay::Dot4, false) => ((kk / 4) * 32 + (o / 4) * 16 + (o % 4) * 4 + kk % 4, false),
         (Lay::Dot4, true) => ((kk / 8) * 32 + (o / 4) * 16 + (o % 4) * 4 + kk % 4, (kk / 4) % 2 == 1),
+        (Lay::Col4, _) => ((kk / 4) * 16 + (kk % 4 / 2) * 8 + o, kk % 2 == 1),
     }
 }
 
@@ -1674,7 +1722,11 @@ impl Quant {
     /// From codes (int8 values, or int4 in -8..=7) and the scale of each (row, group); `group` divides k and is a
     /// multiple of 16.
     pub fn new(n: usize, k: usize, group: usize, int4: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize, usize) -> f32) -> Quant {
-        let lay = if path() == Path::Dot { Lay::Dot4 } else { Lay::Pair };
+        let lay = match path() {
+            Path::Dot => Lay::Dot4,
+            Path::Neon if int4 && cfg!(target_arch = "aarch64") => Lay::Col4,
+            _ => Lay::Pair,
+        };
         Quant::with_layout(n, k, group, int4, lay, code, scale)
     }
 
@@ -1721,6 +1773,40 @@ impl Quant {
         (v, self.s[(jp * (self.k / self.group) + kk / self.group) * wd + o])
     }
 
+    /// The weights as f32, row j those of output j (n x k).
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    fn dense(&self) -> Vec<f32> {
+        // int4: runs of `R` weights in the low nibbles of `R` bytes, the next `R` in the high ones (`place`)
+        fn runs<const R: usize>(q: &Quant, j: usize, row: &mut [f32]) {
+            let (wd, pb) = (q.lay.width(), q.panel_bytes());
+            let (jp, o) = (j / wd, j % wd);
+            let (w, s) = (&q.w[jp * pb..(jp + 1) * pb], &q.s[jp * (q.k / q.group) * wd..]);
+            for (c, d) in row.chunks_exact_mut(q.group).enumerate() {
+                let s = s[c * wd + o];
+                for (i, d) in d.chunks_exact_mut(2 * R).enumerate() {
+                    let b = place(q.lay, true, o, c * q.group + 2 * R * i).0;
+                    let (lo, hi) = d.split_at_mut(R);
+                    for ((l, h), b) in lo.iter_mut().zip(hi).zip(&w[b..b + R]) {
+                        *l = (b << 4) as i8 as f32 * s;
+                        *h = (b & 0xf0) as i8 as f32 * s;
+                    }
+                }
+            }
+        }
+        let mut out = crate::pool::any(self.n * self.k); // every value is written
+        for (j, row) in out.chunks_exact_mut(self.k).enumerate() {
+            match (self.int4, self.lay) {
+                (true, Lay::Dot4) => runs::<4>(self, j, row),
+                (true, Lay::Pair) => runs::<8>(self, j, row),
+                _ => row.iter_mut().enumerate().for_each(|(kk, v)| {
+                    let (q, s) = self.at(j, kk);
+                    *v = q as f32 * s;
+                }),
+            }
+        }
+        out
+    }
+
     /// out (m x n) = a (m x k) * W^T (+ bias).
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
         self.gemm_as(a, m, bias, false)
@@ -1751,7 +1837,7 @@ impl Quant {
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
-        if !matches!(path, Path::F32 | Path::X86) && self.lay == Lay::Dot4 {
+        if !matches!(path, Path::F32 | Path::X86) && self.lay != Lay::Pair {
             return self.gemm4(a, m, bias, wide);
         }
         let mut out = crate::pool::any(m * self.n); // every value is written (blocks of rows, or groups of columns)
@@ -1920,20 +2006,20 @@ impl Quant {
         #[allow(unsafe_code)]
         if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
             let pairs = p1 - p0;
-            let o0 = (2 * p0 - r0) * stride - c0;
             assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let j0 = jp * 8;
+                let o0 = (2 * p0 - r0) * stride + j0 - c0;
                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                assert!(o0 + (2 * pairs - 1) * stride + 16 <= out.len());
                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
                 // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
                 unsafe {
-                    let op = out[o0 + j0..].as_mut_ptr();
+                    let op = out[o0..].as_mut_ptr();
                     let bp = bias[j0..].as_ptr();
                     for pp in 0..pairs {
                         let qa = act.q.as_ptr().add(pp * 2 * k);
@@ -2080,6 +2166,14 @@ impl Quant {
         let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
         let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let mut out = crate::pool::any(m * n); // every value is written
+        // Arm's matrix unit (`sme`): the whole product on this thread, the same bits
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if sme::gemm(self, a, m, bias, wide, &mut out) {
+            if !zero.is_empty() {
+                crate::pool::give(zero);
+            }
+            return out;
+        }
         let work = m * n * k;
         let mb = crate::par::block_rows(m, 32);
         let threads = crate::par::threads();
@@ -2132,7 +2226,7 @@ impl Quant {
         let mut jp = jp0;
         #[cfg(target_arch = "aarch64")]
         #[allow(unsafe_code)]
-        if (rows == 1 || rows == 2) && k % g == 0 {
+        if self.lay == Lay::Dot4 && (rows == 1 || rows == 2) && k % g == 0 {
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
@@ -2142,7 +2236,7 @@ impl Quant {
                 assert!((rows - 1) * stride + j0 - c0 + 16 <= out.len());
                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
-                // SAFETY: all slices and bounds are asserted above; dotprod is enabled on this path.
+                // SAFETY: all slices and bounds are asserted above; the `sdot` layout is built only where there is dotprod.
                 unsafe {
                     let op = out[j0 - c0..].as_mut_ptr();
                     let bp = bias[j0..].as_ptr();
@@ -2179,11 +2273,13 @@ impl Quant {
                 let (op, st) = if cols < 8 { (part.as_mut_ptr(), 8) } else { (out[j0 - c0..].as_mut_ptr(), stride) };
                 assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
                 assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k % g == 0);
-                // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`); `rows` rows of k codes in
-                // q and of ng scales in sa (asserted above the loop), the panel's weights and scales, 8 bias values and
-                // rows of 8 outputs `st` apart from op (asserted here).
+                // SAFETY: the `sdot` layout is built only on the dotprod path (`Quant::new`), `Col4` is int4 and plain
+                // NEON; `rows` rows of k codes in q and of ng scales in sa (asserted above the loop), the panel's weights
+                // and scales, 8 bias values and rows of 8 outputs `st` apart from op (asserted here).
                 unsafe {
-                    if self.int4 {
+                    if self.lay == Lay::Col4 {
+                        neon::panel_col(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
+                    } else if self.int4 {
                         neon::panel4::<true>(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
                     } else {
                         neon::panel4::<false>(q.as_ptr(), sa.as_ptr(), rows, w.as_ptr(), sw.as_ptr(), k, ng, g, b8.as_ptr(), op, st)
@@ -2940,6 +3036,99 @@ mod neon {
                     let x = *sa.add(r * ng + c);
                     accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
                     accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+                }
+            }
+            let (b0, b1) = (vld1q_f32(bias), vld1q_f32(bias.add(4)));
+            for r in 0..R {
+                vst1q_f32(out.add(r * stride), vaddq_f32(accf[r][0], b0));
+                vst1q_f32(out.add(r * stride + 4), vaddq_f32(accf[r][1], b1));
+            }
+        }
+    }
+
+    macro_rules! mla_lane {
+        ($acc:expr, $w:expr, $a:expr, $l:literal) => {
+            // mla by element: the intrinsic (`vmlaq_laneq_s16`) of two sign-extended int8 vectors is turned back into
+            // dup + smlal + smlal2. The element form takes v0..v15.
+            core::arch::asm!(concat!("mla {acc:v}.8h, {w:v}.8h, {a:v}.h[", $l, "]"), acc = inout(vreg) $acc, w = in(vreg) $w, a = in(vreg_low16) $a, options(pure, nomem, nostack))
+        };
+    }
+
+    /// Plain NEON, int4 in the `Col4` layout: `rows` rows x one panel of 8 outputs, 8 rows per `col4` while they last
+    /// (then 4, 2, 1): row r's sums + bias at out + r * stride. The sums of the other paths.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn panel_col(q: *const i8, sa: *const f32, rows: usize, w: *const u8, sw: *const f32, k: usize, ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize) {
+        let mut r = 0;
+        // SAFETY: as `panel4`, the panel in the `Col4` layout.
+        unsafe {
+            macro_rules! go {
+                ($n:literal) => {{
+                    col4::<$n>(q.add(r * k), sa.add(r * ng), w, sw, k, ng, g, bias, out.add(r * stride), stride);
+                    r += $n;
+                }};
+            }
+            while r < rows {
+                match rows - r {
+                    8.. => go!(8),
+                    4..8 => go!(4),
+                    2..4 => go!(2),
+                    _ => go!(1),
+                }
+            }
+        }
+    }
+
+    /// R (1, 2, 4, 8) rows x 8 outputs: per 8 k each row's 8 codes widened to int16, used by lane against one vector
+    /// of 8 outputs' codes (`mla` by element, 8 products), two int16 accumulators per row (with one, the `mla`s of few
+    /// rows wait for each other). A product is at most 127 * 8 (`quant8`, `quant16` keep |a| <= 127), so an int16 takes
+    /// 32 k; then the accumulators are added into int32. The int32 sum is shifted left by 4 (the other paths multiply
+    /// codes times 16).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn col4<const R: usize>(a: *const i8, sa: *const f32, w: *const u8, sw: *const f32, k: usize, ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize) {
+        // SAFETY: the caller (`panel_col`) guarantees R rows of k activations and ng scales each, a panel of 4k bytes,
+        // 8 bias values and R rows of 8 outputs; g is a multiple of 16, so every read of 8 k and 16 bytes is inside.
+        unsafe {
+            let mut accf = [[vdupq_n_f32(0.0); 2]; R];
+            for c in 0..ng {
+                let mut acc = [[vdupq_n_s32(0); 2]; R];
+                let mut kk = c * g;
+                while kk < (c + 1) * g {
+                    let end = ((c + 1) * g).min(kk + 32);
+                    let mut short = [[vdupq_n_s16(0); 2]; R];
+                    while kk < end {
+                        let av: [int16x8_t; R] = core::array::from_fn(|r| vmovl_s8(vld1_s8(a.add(r * k + kk))));
+                        macro_rules! four {
+                            ($v:expr, $l0:literal, $l1:literal, $l2:literal, $l3:literal) => {{
+                                let v = vld1q_s8(w.add($v) as *const i8);
+                                let (lo, hi) = (vshrq_n_s8::<4>(vshlq_n_s8::<4>(v)), vshrq_n_s8::<4>(v));
+                                let (w0, w2) = (vmovl_s8(vget_low_s8(lo)), vmovl_high_s8(lo));
+                                let (w1, w3) = (vmovl_s8(vget_low_s8(hi)), vmovl_high_s8(hi));
+                                for r in 0..R {
+                                    let [mut s, mut t] = short[r];
+                                    mla_lane!(s, w0, av[r], $l0);
+                                    mla_lane!(t, w1, av[r], $l1);
+                                    mla_lane!(s, w2, av[r], $l2);
+                                    mla_lane!(t, w3, av[r], $l3);
+                                    short[r] = [s, t];
+                                }
+                            }};
+                        }
+                        four!(kk * 4, 0, 1, 2, 3);
+                        four!(kk * 4 + 16, 4, 5, 6, 7);
+                        kk += 8;
+                    }
+                    for r in 0..R {
+                        let s = vaddq_s16(short[r][0], short[r][1]);
+                        acc[r][0] = vaddw_s16(acc[r][0], vget_low_s16(s));
+                        acc[r][1] = vaddw_high_s16(acc[r][1], s);
+                    }
+                }
+                let (s0, s1) = (vld1q_f32(sw.add(c * 8)), vld1q_f32(sw.add(c * 8 + 4)));
+                for r in 0..R {
+                    let x = *sa.add(r * ng + c);
+                    accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(vshlq_n_s32::<4>(acc[r][0])), vmulq_n_f32(s0, x));
+                    accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(vshlq_n_s32::<4>(acc[r][1])), vmulq_n_f32(s1, x));
                 }
             }
             let (b0, b1) = (vld1q_f32(bias), vld1q_f32(bias.add(4)));
@@ -4298,10 +4487,10 @@ impl Panels for QuantF {
 }
 
 /// Dynamic INT8 attention Q * K^T (rows x dh) * (tk x dh)^T -> (rows x tk) on integer paths (aarch64 dotprod/i8mm),
-/// falling back to f32 `Packed` GEMM elsewhere.
+/// falling back to f32 `Packed` GEMM elsewhere and with `accelerate` (fewer instructions than the int8 kernels).
 pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_stride: usize, col0: usize) -> Vec<f32> {
     let p = path();
-    let use_int8 = matches!(p, Path::Dot | Path::Mmla)
+    let use_int8 = !ACCELERATE && matches!(p, Path::Dot | Path::Mmla)
         || (cfg!(all(target_arch = "wasm32", target_feature = "simd128", not(target_feature = "relaxed-simd"))) && p == Path::Wasm);
     if use_int8 && dh >= 16 && dh % 16 == 0 && rows >= 128 && tk >= 128 {
         let group = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 };
@@ -4354,10 +4543,10 @@ pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_s
 }
 
 /// Dynamic INT8 attention W * V (rows x tk) * (tk x dh) -> (rows x dh) on integer paths (aarch64 dotprod/i8mm),
-/// falling back to f32 `Packed` GEMM elsewhere.
+/// falling back to f32 `Packed` GEMM elsewhere and with `accelerate`.
 pub fn gemm_attn_wv(att: &[f32], rows: usize, tk: usize, v: &[f32], dh: usize, v_stride: usize, col0: usize) -> Vec<f32> {
     let p = path();
-    let use_int8 = matches!(p, Path::Dot | Path::Mmla)
+    let use_int8 = !ACCELERATE && matches!(p, Path::Dot | Path::Mmla)
         || (cfg!(all(target_arch = "wasm32", target_feature = "simd128", not(target_feature = "relaxed-simd"))) && p == Path::Wasm);
     if use_int8 && rows >= 128 && tk >= 128 {
         const G: usize = 64;
@@ -4456,6 +4645,24 @@ impl Linear {
             Weight::Int(q) => q.n,
             Weight::I8(q) => q.n,
         }
+    }
+
+    /// `apply` for language detection. With Accelerate, integer weights are widened to f32 for a product of enough
+    /// rows to pay for that (widening costs the same for one row as for many; 36 breaks even on an M4) and dropped
+    /// after it: fewer instructions, and the model stays int4 in memory.
+    pub fn apply_widened(&self, x: &[f32], m: usize) -> Vec<f32> {
+        #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+        if let (Weight::Int(q), true) = (&self.w, m >= 36) {
+            let w = q.dense();
+            let mut out = crate::pool::any(m * q.n); // every value is written
+            // blocks of rows: Accelerate starts threads of its own for a product of 30 s of audio in one call
+            for (x, out) in x[..m * q.k].chunks(512 * q.k).zip(out.chunks_mut(512 * q.n)) {
+                accelerate::gemm_rows(x, &w, q.n, q.k, self.b.as_deref(), out);
+            }
+            crate::pool::give(w);
+            return out;
+        }
+        self.apply(x, m)
     }
 
     /// x: m rows of k.
@@ -6678,6 +6885,40 @@ mod tests {
         }
     }
 
+    /// The plain NEON int4 layout (`Col4`, `mla` by element into int16) gives the bits of the pair layout's kernels:
+    /// every row-count tail of the kernel, a narrow last panel, groups longer than one int16 flush, and the codes and
+    /// activations that fill the int16 accumulators most.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_int4_columns_same_bits() {
+        if !matches!(path(), Path::Neon | Path::Dot | Path::Mmla) {
+            return; // TINYASR_KERNEL=scalar / f32: the pair layout then rounds differently
+        }
+        let mut seed = 7;
+        for &(n, k, g) in &[(8, 64, 64), (19, 384, 64), (16, 256, 128), (9, 512, 512), (7, 32, 16)] {
+            for extreme in [false, true] {
+                let codes: Vec<i8> = (0..n * k).map(|_| if extreme { -8 } else { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 }).collect();
+                let scales: Vec<f32> = (0..n * k / g).map(|_| 0.01 + rnd(&mut seed).abs() * 0.05).collect();
+                let new = |lay| Quant::with_layout(n, k, g, true, lay, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+                let (pair, col) = (new(Lay::Pair), new(Lay::Col4));
+                for j in 0..n {
+                    for p in 0..k {
+                        assert_eq!(col.at(j, p).0, pair.at(j, p).0, "layout ({j}, {p})");
+                    }
+                }
+                for m in [1, 2, 3, 4, 7, 8, 13, 33] {
+                    let a: Vec<f32> = (0..m * k).map(|i| if extreme { if i / k % 2 == 0 { 1.0 } else { -1.0 } } else { rnd(&mut seed) }).collect();
+                    let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+                    let want = pair.gemm(&a, m, Some(&bias));
+                    let got = col.gemm4(&a, m, Some(&bias), false);
+                    for i in 0..m * n {
+                        assert_eq!(got[i].to_bits(), want[i].to_bits(), "n{n} k{k} g{g} m{m} extreme {extreme} [{i}]: {} vs {}", got[i], want[i]);
+                    }
+                }
+            }
+        }
+    }
+
     /// The x86-64 integer kernels give the bits of the portable integer product (`tile_scalar`).
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     #[test]
@@ -6818,6 +7059,62 @@ mod tests {
                 assert!((a - want).abs() <= 4e-7 * (1.0 + want.abs()), "{v}: {a} vs {want}");
             }
         }
+    }
+
+    /// The matrix unit's products are the `sdot` kernel's to the bit (CPUs with SME2; elsewhere nothing to compare).
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple", feature = "std"))]
+    #[test]
+    fn sme_same_bits() {
+        if !sme::supported() || path() != Path::Dot {
+            eprintln!("sme_same_bits: no usable matrix unit, nothing compared");
+            return;
+        }
+        let mut seed = 21;
+        let mut shapes = vec![(1, 2048, 512, 512, false), (2, 2080, 512, 512, false), (8, 2080, 512, 512, false), (57, 384, 128, 128, false), (57, 128, 384, 384, false), (64, 768, 384, 64, true), (64, 1280, 384, 64, true), (244, 192, 2432, 2432, false), (893, 128, 288, 288, false)];
+        // every remainder of rows (16-row blocks, 32-row passes), columns (panels of 8, blocks of 16 and 32) and groups
+        for m in [1, 2, 3, 5, 15, 16, 17, 31, 32, 33, 47, 48, 49, 65] {
+            for n in [1, 7, 8, 9, 16, 17, 24, 31, 32, 33, 40, 41, 56, 64, 65] {
+                shapes.push((m, n, 64, 64, (m + n) % 2 == 0));
+            }
+        }
+        for (i, g) in [16, 32, 48, 64, 96, 128].into_iter().enumerate() {
+            shapes.push((19, 43, 3 * g, g, false));
+            if g % 32 == 0 {
+                shapes.push((19 + i, 43, 2 * g, g, true));
+            }
+        }
+        // few rows (their own kernel): several groups per row
+        for m in 1..=5 {
+            for (k, g, int4) in [(64, 32, false), (192, 96, false), (384, 128, false), (384, 64, true), (512, 128, true), (512, 512, false)] {
+                shapes.push((m, 3 + 13 * m, k, g, int4));
+            }
+        }
+        let mut done = 0;
+        for &(m, n, k, g, int4) in &shapes {
+            let codes: Vec<i8> = (0..n * k).map(|_| if int4 { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 } else { (rnd(&mut seed) * 128.0).floor().clamp(-128.0, 127.0) as i8 }).collect();
+            let scales: Vec<f32> = (0..n * k / g).map(|_| 0.001 + rnd(&mut seed).abs() * 0.05).collect();
+            let q = Quant::with_layout(n, k, g, int4, Lay::Dot4, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+            let mut a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            a[..g].fill(0.0); // a group of zeros
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            for bias in [Some(&bias[..]), None] {
+                for wide in [false, true] {
+                    let run = || if wide { q.gemm_wide(&a, m, bias) } else { q.gemm(&a, m, bias) };
+                    // (every size goes to the unit, then none does)
+                    sme::TEST_MIN.set(Some(usize::MAX));
+                    let want = run();
+                    sme::TEST_MIN.set(Some(0));
+                    let before = sme::products();
+                    let got = run();
+                    done += sme::products() - before;
+                    for i in 0..m * n {
+                        assert!(want[i].to_bits() == got[i].to_bits(), "m{m} n{n} k{k} g{g} int4 {int4} wide {wide} [{},{}]: {} vs {}", i / n, i % n, got[i], want[i]);
+                    }
+                }
+            }
+        }
+        sme::TEST_MIN.set(None);
+        assert_eq!(done, 4 * shapes.len(), "products on the matrix unit");
     }
 
     /// Any number of threads gives the same bits (row blocks, column groups, the few-rows paths).
@@ -7002,6 +7299,75 @@ mod tests {
         }
     }
 
+    /// `gemm` / `gemm_into` of every `Packed` constructor against the f64 product, for the shape classes a pass uses:
+    /// one row, fewer rows than a micro-tile, columns not a multiple of the panel width, k from 1 up.
+    #[test]
+    fn gemm_matches_the_reference() {
+        let mut seed = 13;
+        for &(m, n, k) in &[(1, 37, 64), (3, 5, 7), (6, 16, 16), (7, 1, 3), (37, 50, 64), (130, 17, 1), (65, 384, 384), (250, 250, 32)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| rnd(&mut seed)).collect(); // n x k
+            let t: Vec<f32> = (0..k * n).map(|i| w[(i % n) * k + i / n]).collect(); // k x n
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            // the same weights inside wider rows
+            let (stride, col0) = (k + 5, 2);
+            let mut rows = vec![f32::NAN; n * stride];
+            (0..n).for_each(|j| rows[j * stride + col0..][..k].copy_from_slice(&w[j * k..(j + 1) * k]));
+            let (cstride, ccol0) = (n + 3, 1);
+            let mut cols = vec![f32::NAN; k * cstride];
+            (0..k).for_each(|p| cols[p * cstride + ccol0..][..n].copy_from_slice(&t[p * n..(p + 1) * n]));
+            let packed = [
+                Packed::from_rows(&w, n, k),
+                Packed::from_strided_rows(&rows, n, k, stride, col0),
+                Packed::from_cols(&t, k, n),
+                Packed::from_strided_cols(&cols, k, n, cstride, ccol0),
+            ];
+            for b in [None, Some(&bias[..])] {
+                for packed in &packed {
+                    let got = gemm(&a, m, packed, b);
+                    let mut into = vec![f32::NAN; m * n]; // written whole
+                    gemm_into(&a, m, packed, b, &mut into);
+                    assert!(got == into, "m{m} n{n} k{k}");
+                    for i in 0..m {
+                        for j in 0..n {
+                            let want = (0..k).map(|p| a[i * k + p] as f64 * w[j * k + p] as f64).sum::<f64>() + b.map_or(0.0, |b| b[j] as f64);
+                            let g = got[i * n + j] as f64;
+                            assert!((g - want).abs() <= 1e-6 * k as f64 + 1e-6, "m{m} n{n} k{k} ({i}, {j}): {g} vs {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The weights widened for Accelerate are the ones the integer kernels multiply, in every layout.
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    #[test]
+    fn dense_weights_are_the_weights() {
+        let mut seed = 5;
+        for (n, k, g) in [(1, 16, 16), (7, 48, 16), (8, 64, 32), (21, 128, 64), (35, 192, 96)] {
+            for int4 in [false, true] {
+                for lay in [Lay::Pair, Lay::Dot4] {
+                    let codes: Vec<i8> = (0..n * k).map(|_| if int4 { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 } else { (rnd(&mut seed) * 128.0).floor().clamp(-128.0, 127.0) as i8 }).collect();
+                    let scales: Vec<f32> = (0..n * k / g).map(|_| 0.001 + rnd(&mut seed).abs() * 0.05).collect();
+                    let q = Quant::with_layout(n, k, g, int4, lay, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+                    let want: Vec<f32> = (0..n * k).map(|i| codes[i] as f32 * scales[i / g]).collect();
+                    assert!(q.dense().iter().zip(&want).all(|(a, b)| (a - b).abs() <= b.abs() * 1e-6), "{n} x {k}, groups of {g}, int4 {int4}");
+                    // the product, over more than one block of rows
+                    let m = 515;
+                    let b: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+                    let x: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+                    let y = Linear { w: Weight::Int(q), b: Some(b.clone()) }.apply_widened(&x, m);
+                    for (i, y) in y.iter().enumerate() {
+                        let (x, w) = (&x[i / n * k..][..k], &want[i % n * k..][..k]);
+                        let (sum, abs) = x.iter().zip(w).fold((b[i % n] as f64, 1.0), |(s, a), (x, w)| (s + *x as f64 * *w as f64, a + (x * w).abs() as f64));
+                        assert!((*y as f64 - sum).abs() <= abs * 1e-5, "{n} x {k}, value {i}: {y} {sum}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn quantf_matches_f32() {
         let mut seed = 7;
@@ -7014,7 +7380,7 @@ mod tests {
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
             let (got, want) = (q.gemm(&a, m, Some(&bias)), gemm(&a, m, &Packed::from_rows(&dense, n, k), Some(&bias)));
             for (g, w) in got.iter().zip(&want) {
-                if m > 8 {
+                if m > 8 && !ACCELERATE {
                     assert_eq!(g, w);
                 } else {
                     assert!((g - w).abs() < 1e-5 * (1.0 + w.abs()) * k as f32, "{g} vs {w}");

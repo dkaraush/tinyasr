@@ -16,6 +16,11 @@ crate-type = ["rlib", "staticlib"]
 default = ["std"]
 std = []
 c-api = []
+# Apple targets only (ignored elsewhere): f32 products (`Packed`: Silero VAD, f32 weights, the small attention
+# products) on Accelerate's cblas_sgemm, which runs on the CPU's matrix unit (AMX, SME) instead of the NEON kernel.
+# Results agree with the NEON kernel to float rounding, not bit for bit. Language detection also widens its integer
+# weights for it (`Linear::apply_widened`). A host that links the static library adds Accelerate.framework.
+accelerate = []
 
 [dependencies]
 

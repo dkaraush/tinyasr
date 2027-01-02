@@ -88,6 +88,20 @@ pub fn version() -> u32 {
     11
 }
 
+/// Integer matrix products on the CPU's matrix unit (Apple's SME2: M4 / A18 class and later), with the same results to
+/// the bit, on the calling thread (at most one thread in the process at a time; other products stay on the usual kernels
+/// and threads). Off until turned on; process-wide, at any time. Returns the state after, as [`matrix_unit`]. While a
+/// product runs on the unit the calling thread's signals are blocked (a handler run in streaming mode would fault).
+/// std builds: TINYASR_SME=1 / 0 overrides it (for tests).
+pub fn set_matrix_unit(on: bool) -> i32 {
+    kernels::matrix_unit(Some(on))
+}
+
+/// 0: no usable matrix unit (CPU, system or target), 1: there but off, 2: on.
+pub fn matrix_unit() -> i32 {
+    kernels::matrix_unit(None)
+}
+
 /// The place of the one language to recognize in among a model's `codes`. `lang` is one of the codes (any case, `_` or
 /// `-`), or a plain language whose variants the model has ("uz": the first of "uz-Latn", "uz-Cyrl"; what tinylid says
 /// for them). Anything else is an error that says what to do: no language (even if the model has a single one), or a
