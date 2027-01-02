@@ -327,11 +327,11 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || !(2..=8192).contains(&d) || !(1..=4096).contains(&n_langs) {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        if ffn.iter().any(|&f| !(1..=65536).contains(&f)) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -1188,6 +1188,31 @@ mod restrict_tests {
         let s = resolve_sisters(&l, &names);
         let r = restrict_probs(&l, &s, &[0.3, 0.6, 0.1], &["ID", "uz-Cyrl"]);
         assert!((r[0] - 0.9).abs() < 1e-6 && (r[2] - 0.1).abs() < 1e-6, "{r:?}");
+    }
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::Model;
+
+    fn model_header(n_mels: u32, d: u32, heads: u32, n_layers: u32, n_langs: u32, ffn: &[u32]) -> Vec<u8> {
+        let mut bytes = b"TLID".to_vec();
+        for value in [1, n_mels, d, heads, n_layers, n_langs].into_iter().chain(ffn.iter().copied()) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn rejects_zero_dimensions_before_reading_model_tensors() {
+        let valid = (80, 384, 6, 1, 78);
+        for bytes in [
+            model_header(valid.0, 0, valid.2, valid.3, valid.4, &[128]),
+            model_header(valid.0, valid.1, valid.2, valid.3, 0, &[128]),
+            model_header(valid.0, valid.1, valid.2, valid.3, valid.4, &[0]),
+        ] {
+            assert!(matches!(Model::from_bytes(&bytes), Err("bad model header")));
+        }
     }
 }
 
